@@ -15,11 +15,12 @@ use windows_sys::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    ShowWindowAsync, GWL_EXSTYLE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
 
@@ -129,6 +130,39 @@ pub fn cursor_pos() -> (i32, i32) {
 pub unsafe fn exclude_from_capture(hwnd: *mut c_void) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity;
     SetWindowDisplayAffinity(hwnd as HWND, WDA_EXCLUDEFROMCAPTURE);
+}
+
+/// Non-blocking ShowWindow: posting is instant, while the synchronous variant used by tao blocks
+/// for ~20-45 ms per hidden WebView2 window (it would make a three-monitor reveal take ~90 ms).
+pub unsafe fn show_window_async(hwnd: *mut c_void, activate: bool) {
+    ShowWindowAsync(hwnd as HWND, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+}
+
+pub unsafe fn hide_window_async(hwnd: *mut c_void) {
+    ShowWindowAsync(hwnd as HWND, SW_HIDE);
+}
+
+/// Brings a just-shown window to the foreground. Tries SetForegroundWindow first and, when the
+/// foreground lock refuses it, attaches to the foreground thread's input queue and retries.
+pub unsafe fn activate_window(hwnd: *mut c_void) {
+    let h = hwnd as HWND;
+    if GetForegroundWindow() == h {
+        return;
+    }
+    if SetForegroundWindow(h) != 0 {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+    let cur_tid = GetCurrentThreadId();
+    if fg_tid != 0 && fg_tid != cur_tid {
+        AttachThreadInput(cur_tid, fg_tid, 1);
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        AttachThreadInput(cur_tid, fg_tid, 0);
+    } else {
+        BringWindowToTop(h);
+    }
 }
 
 /// Copy a screen rectangle (physical pixels, virtual-screen coordinates) into a top-down RGBA buffer.

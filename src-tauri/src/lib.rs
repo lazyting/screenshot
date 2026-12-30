@@ -20,6 +20,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use settings::{ActiveHotkeys, Settings};
 
 struct MonitorCap {
+    /// Frozen frame as PNG (fast fdeflate encode, small enough for the IPC round-trip).
     png: Vec<u8>,
     w: u32,
     h: u32,
@@ -54,6 +55,8 @@ struct AppState {
     overlay_layout: Mutex<Vec<(i32, i32, u32, u32)>>,
     /// Last time the warm overlay pool was used; the pool is released after an idle period.
     overlay_last_used: Mutex<Option<Instant>>,
+    /// Cursor position (virtual-screen physical px) at the moment the current capture started.
+    capture_cursor: Mutex<(i32, i32)>,
 }
 
 #[derive(Serialize, Clone)]
@@ -72,6 +75,15 @@ struct RectOut {
     y: i32,
     w: i32,
     h: i32,
+}
+
+/// Payload of the `capture-now` event / `overlay_pending` result.
+#[derive(Serialize, Clone)]
+struct CaptureNow {
+    gen: u32,
+    /// Cursor position on the virtual screen at capture time, so the magnifier can appear at once.
+    cx: i32,
+    cy: i32,
 }
 
 #[derive(Serialize)]
@@ -254,7 +266,10 @@ fn hide_overlays_inner(app: &AppHandle) -> bool {
         if label.starts_with("overlay-") {
             if w.is_visible().unwrap_or(false) {
                 was_visible = true;
-                let _ = w.hide();
+                // Non-blocking hide: tao's synchronous hide costs ~20-45 ms per window.
+                if let Ok(h) = w.hwnd() {
+                    unsafe { win::hide_window_async(h.0 as *mut std::ffi::c_void) };
+                }
             }
         }
     }
@@ -337,6 +352,7 @@ fn start_capture(app: &AppHandle) {
 fn do_start_capture(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
 
+    perf_note(&format!("t={:.1} capture enter", since_capture_start()));
     // 1. Invalidate in-flight sessions and hide any overlay that is still on screen.
     if hide_overlays_inner(app) {
         // Give DWM a moment to drop the hidden overlay (it is also excluded from capture anyway).
@@ -348,15 +364,36 @@ fn do_start_capture(app: &AppHandle) -> Result<(), String> {
     if mons.is_empty() {
         return Err("no monitor found".into());
     }
+    let (cur_x, cur_y) = win::cursor_pos();
+    *state.capture_cursor.lock().unwrap() = (cur_x, cur_y);
     ensure_overlay_windows(app, &mons)?;
 
+    // Grab and PNG-encode all monitors in parallel: one thread per monitor does BitBlt -> RGBA ->
+    // fast PNG (fdeflate). Raw pixels would be 8 MB per screen over IPC; the fast PNG is a fraction
+    // of that and decodes natively in the overlay page (createImageBitmap).
+    let results: Vec<Result<MonitorCap, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = mons
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                scope.spawn(move || -> Result<MonitorCap, String> {
+                    let rgba = win::capture_rect(m.x, m.y, m.w, m.h).map_err(|e| format!("monitor {i}: {e}"))?;
+                    let png = encode_png(m.w as u32, m.h as u32, &rgba)?;
+                    Ok(MonitorCap { png, w: m.w as u32, h: m.h as u32, x: m.x, y: m.y, scale: m.scale })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("capture thread panicked".into())))
+            .collect()
+    });
     let mut caps = Vec::with_capacity(mons.len());
-    for (i, m) in mons.iter().enumerate() {
-        let rgba = win::capture_rect(m.x, m.y, m.w, m.h).map_err(|e| format!("monitor {i}: {e}"))?;
-        let png = encode_png(m.w as u32, m.h as u32, &rgba)?;
-        caps.push(MonitorCap { png, w: m.w as u32, h: m.h as u32, x: m.x, y: m.y, scale: m.scale });
+    for r in results {
+        caps.push(r?);
     }
     *state.monitors.lock().unwrap() = caps;
+    perf_note(&format!("t={:.1} monitors captured", since_capture_start()));
 
     // 3. Final generation for this capture: ask every (hidden, already loaded) overlay page to fetch
     //    and paint the frozen bitmap. They call `overlay_ready`; all overlays are shown together
@@ -364,11 +401,13 @@ fn do_start_capture(app: &AppHandle) -> Result<(), String> {
     let gen = state.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.overlay_ready.lock().unwrap().clear();
     state.overlay_active.store(true, Ordering::SeqCst);
+    let payload = CaptureNow { gen, cx: cur_x, cy: cur_y };
     for i in 0..mons.len() {
         let label = format!("overlay-{i}");
-        let _ = app.emit_to(label.as_str(), "capture-now", gen);
+        let _ = app.emit_to(label.as_str(), "capture-now", payload.clone());
     }
     *state.overlay_last_used.lock().unwrap() = Some(Instant::now());
+    perf_note(&format!("t={:.1} capture-now emitted", since_capture_start()));
     Ok(())
 }
 
@@ -513,11 +552,34 @@ fn get_monitor(state: State<AppState>, m: usize) -> Result<MonitorMeta, String> 
     Ok(MonitorMeta { x: c.x, y: c.y, w: c.w, h: c.h, scale: c.scale })
 }
 
+/// Frozen frame of monitor `m` as PNG bytes.
 #[tauri::command]
 fn get_capture(state: State<AppState>, m: usize) -> Result<tauri::ipc::Response, String> {
     let mons = state.monitors.lock().unwrap();
     let c = mons.get(m).ok_or("monitor index out of range")?;
     Ok(tauri::ipc::Response::new(c.png.clone()))
+}
+
+fn perf_note(msg: &str) {
+    if let Ok(path) = std::env::var("SNAPLITE_PERF_FILE") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{msg}");
+        }
+    } else {
+        eprintln!("[perf] {msg}");
+    }
+}
+
+/// Timestamp of the last capture trigger, for latency logging only.
+static CAPTURE_START: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn since_capture_start() -> f64 {
+    CAPTURE_START
+        .lock()
+        .unwrap()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 #[tauri::command]
@@ -532,6 +594,7 @@ fn overlay_ready(app: AppHandle, state: State<AppState>, m: usize, gen: u32) {
     if state.overlay_gen.load(Ordering::SeqCst) != gen || !state.overlay_active.load(Ordering::SeqCst) {
         return; // stale generation (cancelled or superseded by a newer capture)
     }
+    perf_note(&format!("t={:.1} overlay_ready m={m}", since_capture_start()));
     let n = state.monitors.lock().unwrap().len();
     if n == 0 {
         return;
@@ -547,26 +610,53 @@ fn overlay_ready(app: AppHandle, state: State<AppState>, m: usize, gen: u32) {
     if state.overlay_shown_gen.swap(gen, Ordering::SeqCst) == gen {
         return; // already shown for this generation
     }
-    let (cx, cy) = win::cursor_pos();
+    let tb = Instant::now();
+    let (cx, cy) = *state.capture_cursor.lock().unwrap();
     let focus_idx = {
         let mons = state.monitors.lock().unwrap();
         mons.iter().position(|c| cx >= c.x && cx < c.x + c.w as i32 && cy >= c.y && cy < c.y + c.h as i32).unwrap_or(0)
     };
-    for i in 0..n {
-        let label = format!("overlay-{i}");
-        if let Some(w) = app.get_webview_window(&label) {
-            let _ = w.show();
-            if i == focus_idx {
-                let _ = w.set_focus();
+    let t_book = tb.elapsed().as_secs_f64() * 1000.0;
+    // Reveal every monitor at once with non-blocking ShowWindowAsync: non-focused monitors first
+    // (no activation), then the monitor under the cursor (activated, so keys reach it immediately).
+    // tao's synchronous show() blocks ~20-45 ms per hidden WebView2 window; posting all three keeps
+    // the reveal effectively atomic and instantaneous.
+    let mut focus_hwnd: Option<*mut std::ffi::c_void> = None;
+    for pass in 0..2 {
+        for i in 0..n {
+            let is_focus = i == focus_idx;
+            if (pass == 1) != is_focus {
+                continue;
+            }
+            let label = format!("overlay-{i}");
+            if let Some(w) = app.get_webview_window(&label) {
+                if let Ok(h) = w.hwnd() {
+                    let raw = h.0 as *mut std::ffi::c_void;
+                    unsafe { win::show_window_async(raw, is_focus) };
+                    if is_focus {
+                        focus_hwnd = Some(raw);
+                    }
+                }
             }
         }
     }
+    // `SW_SHOW` from the posted message normally activates the focused overlay by itself; if the
+    // foreground lock refuses, retry shortly from a helper thread (attaching to the foreground
+    // thread can block, so it must never run on the capture critical path).
+    if let Some(raw) = focus_hwnd {
+        let raw = raw as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            unsafe { win::activate_window(raw as *mut std::ffi::c_void) };
+        });
+    }
+    perf_note(&format!("t={:.1} overlays shown (bookkeeping={t_book:.1}ms reveal={:.1}ms)", since_capture_start(), tb.elapsed().as_secs_f64() * 1000.0 - t_book));
 }
 
 /// Asked by an overlay page when it loads (covers the race where `capture-now` was emitted before
-/// the page finished loading): returns the generation it should prepare, if any.
+/// the page finished loading): returns the capture it should prepare, if any.
 #[tauri::command]
-fn overlay_pending(state: State<AppState>, m: usize) -> Option<u32> {
+fn overlay_pending(state: State<AppState>, m: usize) -> Option<CaptureNow> {
     if !state.overlay_active.load(Ordering::SeqCst) {
         return None;
     }
@@ -577,7 +667,8 @@ fn overlay_pending(state: State<AppState>, m: usize) -> Option<u32> {
     if state.overlay_ready.lock().unwrap().contains(&m) {
         return None;
     }
-    Some(gen)
+    let (cx, cy) = *state.capture_cursor.lock().unwrap();
+    Some(CaptureNow { gen, cx, cy })
 }
 
 #[tauri::command]
@@ -984,6 +1075,7 @@ fn open_settings(app: &AppHandle) {
 }
 
 fn action_capture(app: &AppHandle) {
+    *CAPTURE_START.lock().unwrap() = Some(Instant::now());
     let a = app.clone();
     std::thread::spawn(move || start_capture(&a));
 }

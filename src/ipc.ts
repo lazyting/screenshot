@@ -34,11 +34,18 @@ export interface SettingsDto {
 
 export type HotkeyWhich = 'capture' | 'pin';
 
+/** Payload of the `capture-now` event / `overlay_pending`: capture generation + cursor position. */
+export interface CaptureNow {
+  gen: number;
+  cx: number;
+  cy: number;
+}
+
 export const api = {
   getMonitor: (m: number) => invoke<MonitorMeta>('get_monitor', { m }),
   getCapture: (m: number) => invoke<ArrayBuffer>('get_capture', { m }),
   overlayReady: (m: number, gen: number) => invoke<void>('overlay_ready', { m, gen }),
-  overlayPending: (m: number) => invoke<number | null>('overlay_pending', { m }),
+  overlayPending: (m: number) => invoke<CaptureNow | null>('overlay_pending', { m }),
   detectWindowAt: (x: number, y: number) => invoke<RectOut | null>('detect_window_at', { x, y }),
   cancelCapture: () => invoke<void>('cancel_capture'),
   copyImage: (png: ArrayBuffer) => invoke<void>('copy_image', png),

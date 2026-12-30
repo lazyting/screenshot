@@ -2,7 +2,7 @@
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
-import { api, type MonitorMeta } from '../ipc';
+import { api, type CaptureNow, type MonitorMeta } from '../ipc';
 import { drawShape, hitShape, LINE_HEIGHT, type Shape, type TextShape, type Tool } from './shapes';
 import { ICONS } from './icons';
 import './overlay.css';
@@ -77,10 +77,10 @@ export async function initOverlay(m: number): Promise<void> {
   // ---------- capture data: filled by prepare() for every capture (this window stays warm and hidden
   // between captures, so nothing may assume a bitmap exists before the first prepare) ----------
   let meta: MonitorMeta = { x: 0, y: 0, w: 1, h: 1, scale: 1 };
-  let bmp: CanvasImageSource = document.createElement('canvas');
+  // Drawing helpers (mosaic / blur / magnifier / export) read the frozen picture straight from the base canvas.
+  const bmp: CanvasImageSource = baseCv;
   let W = 1;
   let H = 1;
-  let basePixels: ImageData = new ImageData(1, 1);
   let dpr = 1;
   let currentGen = 0;
 
@@ -103,6 +103,9 @@ export async function initOverlay(m: number): Promise<void> {
   let hoverSeq = 0;
   let cursor = { x: 0, y: 0 };
   let cursorInside = false;
+  // True once a real pointermove arrived in the current capture session (filters out the synthetic
+  // pointerleave Chromium dispatches when a hidden window is shown for the first time).
+  let movedSincePrepare = false;
   let dragStart = { x: 0, y: 0 };
   let dragMoved = false;
   let activeHandle: Handle = null;
@@ -132,9 +135,9 @@ export async function initOverlay(m: number): Promise<void> {
   function pixelAt(x: number, y: number): { r: number; g: number; b: number } {
     const xi = clamp(Math.round(x), 0, W - 1);
     const yi = clamp(Math.round(y), 0, H - 1);
-    const i = (yi * W + xi) * 4;
-    const d = basePixels.data;
-    return { r: d[i], g: d[i + 1], b: d[i + 2] };
+    // Lazy 1x1 read from the software base canvas: much cheaper than copying the whole frame.
+    const d = baseCtx.getImageData(xi, yi, 1, 1).data;
+    return { r: d[0], g: d[1], b: d[2] };
   }
 
   function showToast(msg: string): void {
@@ -843,6 +846,7 @@ export async function initOverlay(m: number): Promise<void> {
     const p = localPoint(e);
     cursor = p;
     cursorInside = true;
+    movedSincePrepare = true;
     switch (phase) {
       case 'idle':
         updateCursor();
@@ -974,7 +978,9 @@ export async function initOverlay(m: number): Promise<void> {
     endPointer(e);
   });
   uiCv.addEventListener('pointerleave', () => {
-    if (phase === 'idle') {
+    // Before the first real move, a leave is the synthetic event from the reveal: keep the
+    // magnifier at the capture-time cursor position instead of dropping it.
+    if (phase === 'idle' && movedSincePrepare) {
       cursorInside = false;
       hoverSeq++;
       hoverRect = null;
@@ -1167,7 +1173,8 @@ export async function initOverlay(m: number): Promise<void> {
   // Rust keeps this window hidden and warm. For every capture it bumps a generation, stores the
   // frozen PNGs and emits `capture-now`; we fetch and paint, then call `overlay_ready`, and Rust
   // shows all overlays at once — so an empty dark window is never visible on screen.
-  async function prepare(gen: number): Promise<void> {
+  async function prepare(info: CaptureNow): Promise<void> {
+    const gen = info.gen;
     if (gen <= currentGen) return;
     currentGen = gen;
 
@@ -1193,12 +1200,12 @@ export async function initOverlay(m: number): Promise<void> {
     erasing = false;
     busy = false;
     cursorInside = false;
+    movedSincePrepare = false;
     window.clearTimeout(toastTimer);
     if (toastEl) toastEl.classList.add('hidden');
 
     try {
-      const m2 = await api.getMonitor(m);
-      const png = await api.getCapture(m);
+      const [m2, png] = await Promise.all([api.getMonitor(m), api.getCapture(m)]);
       if (gen !== currentGen) return;
       const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
       if (gen !== currentGen) {
@@ -1206,7 +1213,6 @@ export async function initOverlay(m: number): Promise<void> {
         return;
       }
       meta = m2;
-      bmp = bitmap;
       W = meta.w;
       H = meta.h;
       for (const cv of [baseCv, annotCv, uiCv]) {
@@ -1214,16 +1220,26 @@ export async function initOverlay(m: number): Promise<void> {
         cv.height = H;
       }
       baseCtx.drawImage(bitmap, 0, 0);
-      basePixels = baseCtx.getImageData(0, 0, W, H);
+      bitmap.close();
+      // The magnifier sits at the cursor position from the moment the overlay appears.
+      const lx = info.cx - meta.x;
+      const ly = info.cy - meta.y;
+      if (lx >= 0 && ly >= 0 && lx < meta.w && ly < meta.h) {
+        cursor = { x: lx, y: ly };
+        cursorInside = true;
+      }
       const rw = stage.getBoundingClientRect().width;
       dpr = rw > 0 ? W / rw : window.devicePixelRatio || 1;
       annotDirty = true;
-      annotCtx.clearRect(0, 0, W, H);
-      uiCtx.clearRect(0, 0, W, H);
       syncToolbar();
       updateCursor();
       redraw();
       await api.overlayReady(m, gen);
+      // requestAnimationFrame may have been deferred while the window was hidden; make sure the
+      // first visible frame after the reveal includes the initial magnifier.
+      window.setTimeout(() => {
+        if (gen === currentGen) redraw();
+      }, 80);
     } catch (err) {
       console.error('[snaplite] overlay prepare failed', err);
     }
@@ -1232,8 +1248,8 @@ export async function initOverlay(m: number): Promise<void> {
   // ---------- init ----------
   buildToolbar();
   updateCursor();
-  void listen<number>('capture-now', (ev) => {
-    void prepare(Number(ev.payload));
+  void listen<CaptureNow>('capture-now', (ev) => {
+    void prepare(ev.payload);
   });
   // Keep dpr in sync if the window is resized (e.g. DPI change).
   window.addEventListener('resize', () => {
@@ -1251,7 +1267,7 @@ export async function initOverlay(m: number): Promise<void> {
   // Covers the race where `capture-now` was emitted before this page finished loading.
   try {
     const pending = await api.overlayPending(m);
-    if (pending !== null && pending !== undefined) void prepare(pending);
+    if (pending) void prepare(pending);
   } catch (err) {
     console.error('[snaplite] overlay pending check failed', err);
   }

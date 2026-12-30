@@ -4,7 +4,7 @@
 
 ## 功能
 
-- **截图（默认 `F1`，被占用时回退 `Ctrl+Alt+F1`）**：冻结所有显示器画面 → 每屏一个遮罩 → 框选区域（遮罩窗口启动后在后台预热并隐藏待命；每次截图先抓屏、前端画好冻结画面后才一次性显示，不会先黑屏；连续截图时秒开，空闲 3 分钟无截图会自动释放预热窗口以节省内存——约 400MB 降到 30MB，下次 F1 冷重建约 0.5 秒，仍不会黑屏；贴图窗口同样画好再显示）
+- **截图（默认 `F1`，被占用时回退 `Ctrl+Alt+F1`）**：冻结所有显示器画面 → 每屏一个遮罩 → 框选区域（遮罩窗口启动后在后台预热并隐藏待命；每次截图先抓屏、前端画好冻结画面后才一次性显示，不会先黑屏；连续截图时秒开，空闲 3 分钟无截图会自动释放预热窗口以节省内存——约 400MB 降到 30MB，下次 F1 冷重建约 0.5 秒，仍不会黑屏；贴图窗口同样画好再显示）。启动链路：三屏并行抓屏 + PNG-fast 编码（约 80–100ms），前端取图解码绘制后一次性异步显示（`ShowWindowAsync`，约 0.1ms），按 `F1` 到遮罩上屏约 **0.16–0.2 秒**，显示瞬间放大镜已在光标处）
   - 自动检测光标下的窗口 / 控件边界（悬停高亮，单击直接选中窗口）
   - 放大镜 + 像素颜色 / 坐标拾取、尺寸标注、8 向手柄调整、方向键微调（Shift ×10）
   - `Ctrl+A` 全屏选择；双击 / `Enter` / `Ctrl+C` 复制到剪贴板；`Ctrl+S` 另存为 PNG；`Esc` 退出
@@ -119,6 +119,7 @@ pnpm tauri build      # 发布构建与安装包（NSIS / MSI），产物在 src
 ```bash
 # SNAPLITE_SHOW_IN_CAPTURE=1 让遮罩窗口可被系统截屏捕获（自动 UI 测试时观察遮罩用；正常使用不要设置）
 # SNAPLITE_OVERLAY_IDLE_SECS=6 调整预热遮罩池的空闲释放秒数（默认 180，测试用）
+# SNAPLITE_PERF_FILE=D:\perf.log 把截图启动链路（抓屏/编码/各屏就绪/显示）的时间戳追加写入文件，用于排查延迟
 SNAPLITE_SHOW_IN_CAPTURE=1 src-tauri/target/debug/snaplite.exe --capture
 powershell -File scripts/shot.ps1 -Out .dev/shot.png [-X -Y -W -H]
 powershell -File scripts/input.ps1 -Script "move 300 300; down; move 900 700 12; up; key enter"

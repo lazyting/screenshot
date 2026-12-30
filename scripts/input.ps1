@@ -83,6 +83,17 @@ foreach ($raw in $Script -split ';') {
     'keydown' { [Sim]::Key((Parse-Vk $p[1]), $true) }
     'keyup' { [Sim]::Key((Parse-Vk $p[1]), $false) }
     'sleep' { Start-Sleep -Milliseconds ([int]$p[1]) }
+    'sweep' {
+      $x1 = [int]$p[1]; $y1 = [int]$p[2]; $x2 = [int]$p[3]; $y2 = [int]$p[4]; $ms = [int]$p[5]
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      while ($sw.ElapsedMilliseconds -lt $ms) {
+        $t = $sw.ElapsedMilliseconds / $ms
+        $nx = [int]($x1 + ($x2 - $x1) * $t); $ny = [int]($y1 + ($y2 - $y1) * $t)
+        [Sim]::SetCursorPos($nx, $ny) | Out-Null
+        Start-Sleep -Milliseconds 6
+      }
+      [Sim]::SetCursorPos($x2, $y2) | Out-Null
+    }
     default { Write-Output "unknown command: $cmd" }
   }
   Start-Sleep -Milliseconds 15
