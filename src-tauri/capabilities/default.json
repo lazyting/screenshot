@@ -1,8 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for SnapLite overlay and pinned-image windows",
-  "windows": ["overlay-*", "pin-*"],
+  "description": "Capabilities for SnapLite overlay, pinned-image and settings windows",
+  "windows": [
+    "overlay-*",
+    "pin-*",
+    "settings"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-close",

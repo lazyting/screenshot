@@ -1,3 +1,4 @@
+mod settings;
 mod win;
 
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+use settings::{ActiveHotkeys, Settings};
 
 struct MonitorCap {
     png: Vec<u8>,
@@ -38,6 +41,8 @@ struct AppState {
     capturing: AtomicBool,
     pins: Mutex<HashMap<String, PinData>>,
     next_pin: AtomicU32,
+    settings: Mutex<Settings>,
+    hotkeys: Mutex<ActiveHotkeys>,
 }
 
 #[derive(Serialize, Clone)]
@@ -64,6 +69,21 @@ struct PinMeta {
     w: u32,
     h: u32,
     zoom: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsDto {
+    hotkey_capture: String,
+    hotkey_pin: String,
+    /// Configured save directory; empty string means the default (Pictures).
+    save_dir: String,
+    default_save_dir: String,
+    /// Hotkeys that are actually registered right now (fallback key when the desired one is taken).
+    active_capture: String,
+    capture_fallback: bool,
+    active_pin: String,
+    pin_fallback: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +368,14 @@ fn on_f3(app: &AppHandle) {
 fn dialog_save_png(app: &AppHandle, bytes: Vec<u8>, overlay_caller: Option<String>) {
     let name = format!("SnapLite_{}.png", win::timestamp());
     let mut builder = app.dialog().file().set_file_name(name.clone()).add_filter("PNG 图片", &["png"]);
-    if let Ok(dir) = app.path().picture_dir() {
+    // Configured save directory from the settings window; falls back to Pictures when unset/missing.
+    let configured = app.state::<AppState>().settings.lock().unwrap().save_dir.clone();
+    let dir = if !configured.is_empty() && std::path::Path::new(&configured).is_dir() {
+        Some(std::path::PathBuf::from(configured))
+    } else {
+        app.path().picture_dir().ok()
+    };
+    if let Some(dir) = dir {
         builder = builder.set_directory(dir);
     }
     let app_cb = app.clone();
@@ -498,27 +525,305 @@ fn save_pin_as(app: AppHandle, state: State<AppState>, id: String) -> Result<(),
 }
 
 // ---------------------------------------------------------------------------
+// Commands: settings window
+// ---------------------------------------------------------------------------
+
+fn settings_dto(app: &AppHandle, state: &AppState) -> SettingsDto {
+    let s = state.settings.lock().unwrap().clone();
+    let hk = state.hotkeys.lock().unwrap().clone();
+    SettingsDto {
+        hotkey_capture: s.hotkey_capture,
+        hotkey_pin: s.hotkey_pin,
+        save_dir: s.save_dir,
+        default_save_dir: app.path().picture_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+        active_capture: hk.capture,
+        capture_fallback: hk.capture_fallback,
+        active_pin: hk.pin,
+        pin_fallback: hk.pin_fallback,
+    }
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: State<AppState>) -> SettingsDto {
+    settings_dto(&app, &state)
+}
+
+/// Re-registers one action's hotkey. On failure (key taken by another program / invalid accelerator)
+/// the previous registration is restored and an error is returned to the settings window.
+#[tauri::command]
+fn set_hotkey(app: AppHandle, state: State<AppState>, which: String, accelerator: String) -> Result<SettingsDto, String> {
+    let acc = accelerator.trim().to_string();
+    if acc.is_empty() {
+        return Err("快捷键不能为空".into());
+    }
+    let (action, is_capture, other_label): (fn(&AppHandle), bool, &str) = match which.as_str() {
+        "capture" => (action_capture, true, "贴图"),
+        "pin" => (action_pin, false, "截图"),
+        _ => return Err("未知的快捷键类型".into()),
+    };
+    let (cur_desired, cur_active, other_desired, other_active) = {
+        let s = state.settings.lock().unwrap().clone();
+        let hk = state.hotkeys.lock().unwrap().clone();
+        if is_capture {
+            (s.hotkey_capture, hk.capture, s.hotkey_pin, hk.pin)
+        } else {
+            (s.hotkey_pin, hk.pin, s.hotkey_capture, hk.capture)
+        }
+    };
+    if acc.eq_ignore_ascii_case(&other_desired) || acc.eq_ignore_ascii_case(&other_active) {
+        return Err(format!("{acc} 已被「{other_label}」占用"));
+    }
+    if acc == cur_desired && cur_active == cur_desired {
+        return Ok(settings_dto(&app, &state));
+    }
+
+    // Swap: drop the current registration, try the new key, roll back if the system rejects it.
+    let gs = app.global_shortcut();
+    if !cur_active.is_empty() {
+        let _ = gs.unregister(cur_active.as_str());
+    }
+    match register_action(&app, &acc, action) {
+        Ok(_) => {
+            {
+                let mut s = state.settings.lock().unwrap();
+                if is_capture {
+                    s.hotkey_capture = acc.clone();
+                } else {
+                    s.hotkey_pin = acc.clone();
+                }
+                if let Err(e) = settings::save(&app, &s) {
+                    eprintln!("[snaplite] save settings failed: {e}");
+                }
+            }
+            {
+                let mut hk = state.hotkeys.lock().unwrap();
+                if is_capture {
+                    hk.capture = acc.clone();
+                    hk.capture_fallback = false;
+                } else {
+                    hk.pin = acc.clone();
+                    hk.pin_fallback = false;
+                }
+            }
+            update_tray_tooltip(&app);
+            Ok(settings_dto(&app, &state))
+        }
+        Err(_) => {
+            if !cur_active.is_empty() {
+                let _ = register_action(&app, &cur_active, action);
+            }
+            Err(format!("快捷键 {acc} 注册失败，可能已被其他程序占用"))
+        }
+    }
+}
+
+/// Restores default hotkeys (F1 / F3), falling back to Ctrl+Alt+F1 / Ctrl+Alt+F3 if taken.
+#[tauri::command]
+fn reset_hotkeys(app: AppHandle, state: State<AppState>) -> SettingsDto {
+    {
+        let hk = state.hotkeys.lock().unwrap().clone();
+        let gs = app.global_shortcut();
+        if !hk.capture.is_empty() {
+            let _ = gs.unregister(hk.capture.as_str());
+        }
+        if !hk.pin.is_empty() {
+            let _ = gs.unregister(hk.pin.as_str());
+        }
+    }
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.hotkey_capture = settings::DEFAULT_CAPTURE_KEY.into();
+        s.hotkey_pin = settings::DEFAULT_PIN_KEY.into();
+        if let Err(e) = settings::save(&app, &s) {
+            eprintln!("[snaplite] save settings failed: {e}");
+        }
+    }
+    init_hotkeys(&app);
+    settings_dto(&app, &state)
+}
+
+/// Temporarily unregister all hotkeys while the settings window records a new combination, so the
+/// pressed keys reach the page instead of being swallowed (or fired) by RegisterHotKey.
+#[tauri::command]
+fn suspend_hotkeys(app: AppHandle, state: State<AppState>) -> SettingsDto {
+    {
+        let mut hk = state.hotkeys.lock().unwrap();
+        let gs = app.global_shortcut();
+        if !hk.capture.is_empty() {
+            let _ = gs.unregister(hk.capture.as_str());
+        }
+        if !hk.pin.is_empty() {
+            let _ = gs.unregister(hk.pin.as_str());
+        }
+        hk.capture.clear();
+        hk.capture_fallback = false;
+        hk.pin.clear();
+        hk.pin_fallback = false;
+    }
+    update_tray_tooltip(&app);
+    settings_dto(&app, &state)
+}
+
+/// Re-registers any hotkey that is currently not registered (after recording ends or is cancelled).
+#[tauri::command]
+fn resume_hotkeys(app: AppHandle, state: State<AppState>) -> SettingsDto {
+    ensure_hotkeys(&app);
+    settings_dto(&app, &state)
+}
+
+#[tauri::command]
+fn choose_save_dir(app: AppHandle) -> Result<(), String> {
+    let a = app.clone();
+    app.dialog().file().set_title("选择截图保存目录").pick_folder(move |path| {
+        let Some(fp) = path else { return };
+        let Ok(dir) = fp.into_path() else { return };
+        {
+            let st = a.state::<AppState>();
+            let mut s = st.settings.lock().unwrap();
+            s.save_dir = dir.display().to_string();
+            if let Err(e) = settings::save(&a, &s) {
+                eprintln!("[snaplite] save settings failed: {e}");
+            }
+        }
+        let _ = a.emit_to("settings", "settings-changed", ());
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_save_dir(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.save_dir.clear();
+        settings::save(&app, &s)?;
+    }
+    let _ = app.emit_to("settings", "settings-changed", ());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // App wiring
 // ---------------------------------------------------------------------------
 
-fn register_hotkey(app: &tauri::AppHandle, key: &str, fallback: &str, action: fn(&AppHandle)) {
-    let gs = app.global_shortcut();
-    let r = gs.on_shortcut(key, move |ah, _sc, ev| {
-        if ev.state() == ShortcutState::Pressed {
-            action(ah);
-        }
-    });
-    if let Err(e) = r {
-        eprintln!("[snaplite] hotkey {key} unavailable ({e}), falling back to {fallback}");
-        let r2 = app.global_shortcut().on_shortcut(fallback, move |ah, _sc, ev| {
+const FALLBACK_CAPTURE_KEY: &str = "Ctrl+Alt+F1";
+const FALLBACK_PIN_KEY: &str = "Ctrl+Alt+F3";
+
+/// Register one global shortcut with its action.
+fn register_action(app: &AppHandle, key: &str, action: fn(&AppHandle)) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(key, move |ah, _sc, ev| {
             if ev.state() == ShortcutState::Pressed {
                 action(ah);
             }
-        });
-        if let Err(e2) = r2 {
-            eprintln!("[snaplite] fallback hotkey {fallback} unavailable too: {e2}");
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Registers any hotkey that is not registered yet (desired key from settings, falling back to
+/// Ctrl+Alt+F1 / Ctrl+Alt+F3 when it is unavailable) and records what is actually active.
+fn ensure_hotkeys(app: &AppHandle) {
+    let (kc, kp) = {
+        let st = app.state::<AppState>();
+        let s = st.settings.lock().unwrap();
+        (s.hotkey_capture.clone(), s.hotkey_pin.clone())
+    };
+    let mut hk = app.state::<AppState>().hotkeys.lock().unwrap().clone();
+    let mut changed = false;
+
+    if hk.capture.is_empty() {
+        match register_action(app, &kc, action_capture) {
+            Ok(_) => {
+                hk.capture = kc.clone();
+                hk.capture_fallback = false;
+                changed = true;
+            }
+            Err(e) => {
+                eprintln!("[snaplite] hotkey {kc} unavailable ({e})");
+                if kc != FALLBACK_CAPTURE_KEY && register_action(app, FALLBACK_CAPTURE_KEY, action_capture).is_ok() {
+                    hk.capture = FALLBACK_CAPTURE_KEY.into();
+                    hk.capture_fallback = true;
+                    changed = true;
+                }
+            }
         }
     }
+    if hk.pin.is_empty() {
+        match register_action(app, &kp, action_pin) {
+            Ok(_) => {
+                hk.pin = kp.clone();
+                hk.pin_fallback = false;
+                changed = true;
+            }
+            Err(e) => {
+                eprintln!("[snaplite] hotkey {kp} unavailable ({e})");
+                if kp != FALLBACK_PIN_KEY && register_action(app, FALLBACK_PIN_KEY, action_pin).is_ok() {
+                    hk.pin = FALLBACK_PIN_KEY.into();
+                    hk.pin_fallback = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        *app.state::<AppState>().hotkeys.lock().unwrap() = hk;
+        update_tray_tooltip(app);
+    }
+}
+
+/// Registers both hotkeys from scratch (startup, reset to defaults).
+fn init_hotkeys(app: &AppHandle) {
+    *app.state::<AppState>().hotkeys.lock().unwrap() = ActiveHotkeys::default();
+    ensure_hotkeys(app);
+}
+
+fn update_tray_tooltip(app: &AppHandle) {
+    let hk = app.state::<AppState>().hotkeys.lock().unwrap().clone();
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let mut tip = String::from("SnapLite");
+        if !hk.capture.is_empty() {
+            tip.push_str(&format!(" — {} 截图", hk.capture));
+        }
+        if !hk.pin.is_empty() {
+            tip.push_str(&format!(" · {} 贴图", hk.pin));
+        }
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+/// Opens (or focuses) the settings window. Creation happens on a worker thread: building a WebView2
+/// window from the main thread inside a menu/command handler deadlocks.
+fn open_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let a = app.clone();
+    std::thread::spawn(move || {
+        let url = WebviewUrl::App("index.html?mode=settings".into());
+        match WebviewWindowBuilder::new(&a, "settings", url)
+            .title("SnapLite 设置")
+            .inner_size(520.0, 596.0)
+            .resizable(false)
+            .maximizable(false)
+            .center()
+            .background_color(tauri::window::Color(244, 245, 247, 255))
+            .build()
+        {
+            Ok(w) => {
+                let _ = w.set_focus();
+            }
+            Err(e) => {
+                if let Some(w) = a.get_webview_window("settings") {
+                    let _ = w.set_focus();
+                } else {
+                    eprintln!("[snaplite] open settings failed: {e}");
+                }
+            }
+        }
+    });
 }
 
 fn action_capture(app: &AppHandle) {
@@ -531,20 +836,23 @@ fn action_pin(app: &AppHandle) {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let capture = MenuItem::with_id(app, "capture", "截图  (F1)", true, None::<&str>)?;
-    let pin = MenuItem::with_id(app, "pin", "贴图剪贴板图片  (F3)", true, None::<&str>)?;
+    let capture = MenuItem::with_id(app, "capture", "截图", true, None::<&str>)?;
+    let pin = MenuItem::with_id(app, "pin", "贴图剪贴板图片", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出 SnapLite", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&capture, &pin, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&capture, &pin, &sep, &settings_item, &sep2, &quit])?;
 
     TrayIconBuilder::with_id("main-tray")
         .icon(app.default_window_icon().unwrap().clone())
-        .tooltip("SnapLite — F1 截图 · F3 贴图")
+        .tooltip("SnapLite")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "capture" => action_capture(app),
             "pin" => action_pin(app),
+            "settings" => open_settings(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -567,6 +875,8 @@ fn handle_cli_args(app: &AppHandle, args: &[String]) {
     } else if args.iter().any(|a| a == "--pin-clipboard") {
         let a = app.clone();
         std::thread::spawn(move || pin_from_clipboard(&a));
+    } else if args.iter().any(|a| a == "--settings") {
+        open_settings(app);
     }
 }
 
@@ -593,21 +903,33 @@ pub fn run() {
             get_pin_data,
             set_pin_size,
             copy_pin,
-            save_pin_as
+            save_pin_as,
+            get_settings,
+            set_hotkey,
+            reset_hotkeys,
+            suspend_hotkeys,
+            resume_hotkeys,
+            choose_save_dir,
+            reset_save_dir
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
                 if label.starts_with("pin-") {
                     window.app_handle().state::<AppState>().pins.lock().unwrap().remove(&label);
+                } else if label == "settings" {
+                    // The settings window may be closed while recording a hotkey (hotkeys suspended):
+                    // make sure the desired hotkeys are registered again.
+                    ensure_hotkeys(window.app_handle());
                 }
             }
         })
         .setup(|app| {
             build_tray(app)?;
             let handle = app.handle();
-            register_hotkey(handle, "F1", "Ctrl+Alt+F1", action_capture);
-            register_hotkey(handle, "F3", "Ctrl+Alt+F3", action_pin);
+            let loaded = settings::load(handle);
+            *handle.state::<AppState>().settings.lock().unwrap() = loaded;
+            init_hotkeys(handle);
             let args: Vec<String> = std::env::args().collect();
             handle_cli_args(handle, &args);
             Ok(())

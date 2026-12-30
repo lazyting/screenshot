@@ -21,6 +21,19 @@ export interface PinMeta {
   zoom: number;
 }
 
+export interface SettingsDto {
+  hotkeyCapture: string;
+  hotkeyPin: string;
+  saveDir: string;
+  defaultSaveDir: string;
+  activeCapture: string;
+  captureFallback: boolean;
+  activePin: string;
+  pinFallback: boolean;
+}
+
+export type HotkeyWhich = 'capture' | 'pin';
+
 export const api = {
   getMonitor: (m: number) => invoke<MonitorMeta>('get_monitor', { m }),
   getCapture: (m: number) => invoke<ArrayBuffer>('get_capture', { m }),
@@ -35,4 +48,12 @@ export const api = {
   setPinSize: (id: string, w: number, h: number) => invoke<number>('set_pin_size', { id, w, h }),
   copyPin: (id: string) => invoke<void>('copy_pin', { id }),
   savePinAs: (id: string) => invoke<void>('save_pin_as', { id }),
+
+  getSettings: () => invoke<SettingsDto>('get_settings'),
+  setHotkey: (which: HotkeyWhich, accelerator: string) => invoke<SettingsDto>('set_hotkey', { which, accelerator }),
+  resetHotkeys: () => invoke<SettingsDto>('reset_hotkeys'),
+  suspendHotkeys: () => invoke<SettingsDto>('suspend_hotkeys'),
+  resumeHotkeys: () => invoke<SettingsDto>('resume_hotkeys'),
+  chooseSaveDir: () => invoke<void>('choose_save_dir'),
+  resetSaveDir: () => invoke<void>('reset_save_dir'),
 };

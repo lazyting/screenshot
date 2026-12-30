@@ -15,4 +15,8 @@ if (mode === 'pin') {
   void import('./overlay/overlay')
     .then((mod) => mod.initOverlay(m))
     .catch((e) => console.error('[snaplite] overlay init failed', e));
+} else if (mode === 'settings') {
+  void import('./settings/settings')
+    .then((mod) => mod.initSettings())
+    .catch((e) => console.error('[snaplite] settings init failed', e));
 }
