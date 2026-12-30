@@ -26,7 +26,10 @@ const toolchainDir = path.join(
   'self-contained',
 );
 const cargoBinDir = path.join(home, '.cargo', 'bin');
-const extra = [toolchainDir, cargoBinDir].filter((d) => existsSync(d));
+// Only use the GNU toolchain dir when it carries our patch (gcc.exe shim); on a machine set up the
+// standard MSVC way (see README "方案 A") it is simply skipped.
+const extra = [cargoBinDir];
+if (existsSync(path.join(toolchainDir, 'gcc.exe'))) extra.unshift(toolchainDir);
 
 const env = { ...process.env, PATH: [...extra, process.env.PATH ?? ''].join(path.delimiter) };
 const require = createRequire(import.meta.url);

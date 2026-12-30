@@ -30,18 +30,73 @@ src-tauri/src/
 scripts/                     自动化自测脚本（模拟输入、截屏、读剪贴板）
 ```
 
-## 构建环境说明（本机）
+## 构建环境说明：没有 VS Build Tools 能编吗？
 
-本机没有安装 Visual Studio / Windows SDK，因此使用已安装的 **GNU 工具链**（`stable-x86_64-pc-windows-gnu`，rustup 默认）编译：
+**能。** VS Build Tools 只是"从源码编译"时用到的工具，不是运行依赖，也不会被打进安装包。
 
-- 往 rustup 的 `stable-x86_64-pc-windows-gnu/.../bin/self-contained/` 目录补充了 MSYS2 binutils 的
-  `as.exe`、`dlltool.exe`、`windres.exe`、`ar.exe`、`ranlib.exe` 及依赖 DLL（`libz-1.dll`、`libzstd.dll`、`libintl-8.dll`、`libiconv-2.dll`），替换了原先缺少汇编器的 `dlltool`。
-- `windres` 需要 C 预处理器 `gcc`；`src-tauri/../.toolchain/gcc-shim` 编译出的 `gcc.exe` 只做最简单的预处理（去掉 `#pragma` 行），放在同一目录供 `windres` 调用。
-- `scripts/tauri.mjs` 是 `pnpm tauri` 的包装：启动 Tauri CLI 前把工具链的 `self-contained` 目录与 `~/.cargo/bin` 前置进 `PATH`（cargo 的 `[env] PATH` 对 rustc 子进程不生效）。因此直接 `pnpm tauri dev` / `pnpm tauri build` 即可，无需手动改 PATH。
-- `src-tauri/Cargo.toml` 中 `crate-type = ["rlib"]`（GNU ld 无法链接脚手架默认的 `cdylib`）。
-- `.toolchain/gcc-shim` 是上面 `gcc.exe` 的源码。
+### VS Build Tools 是干什么的
 
-> 如果以后安装了 Visual Studio Build Tools + Windows SDK，可切回 `rustup default stable-x86_64-pc-windows-msvc`，届时 `scripts/tauri.mjs` 的 PATH 前置与 `gcc.exe` shim 都可以不要（GNU 版 `src-tauri/Cargo.toml` 的 `crate-type` 可保留）。
+Rust 在 Windows 上默认使用 MSVC 工具链（`stable-x86_64-pc-windows-msvc`），它自身不带链接器，最后把目标文件拼成 `.exe` 时需要：
+
+- `link.exe` —— MSVC 链接器；
+- Windows SDK 里的 `kernel32.lib`、`user32.lib` 等系统导入库。
+
+这两样由 Visual Studio Build Tools（勾选"使用 C++ 的桌面开发"）或 Visual Studio 提供，所以 Tauri 官方文档要求安装它。它只参与编译链接，和最终用户无关。
+
+### 三种场景分别要不要
+
+| 场景 | 需要 VS Build Tools 吗 |
+|---|---|
+| **运行** SnapLite（exe / MSI / NSIS 安装包） | **不需要**。任何 Windows 10/11 (x64) 都行，Win11 自带 WebView2 运行时 |
+| **在这台机器上**从源码重新编译（当前配置） | **不需要**，走下面的 GNU 工具链 + 补丁方案 |
+| **换一台机器 / 重装 Rust 后 / CI 上**从源码构建 | 二选一：装 VS Build Tools 走标准 MSVC 路线（推荐），或在那边重做一遍 GNU 补丁 |
+
+### 本机的做法：GNU 工具链 + 补丁
+
+本机没有安装 Visual Studio / Windows SDK。rustup 里同时装着 MSVC 和 GNU 两套工具链，默认激活的是 **GNU**（`stable-x86_64-pc-windows-gnu`）。GNU 工具链自带链接器和系统导入库，不依赖 VS 和 Windows SDK，只是缺几样小工具，已经补齐。
+
+**注意：补丁装在本机的 rustup 工具链目录里（属本机环境修改，不在 git 仓库中）。** 目录为：
+
+```
+%USERPROFILE%\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\
+```
+
+补进去的东西：
+
+| 补齐的东西 | 用途 | 来源 |
+|---|---|---|
+| `as.exe`、`windres.exe`、`ar.exe`、`ranlib.exe`、`objcopy.exe`、`strip.exe`，以及可用的 `dlltool.exe` | 汇编、编译 Windows 资源（`.rc`）、打静态库、为 raw-dylib 生成导入库（工具链自带的 `dlltool` 因缺 `as` 无法工作） | MSYS2 包 `mingw-w64-x86_64-binutils` |
+| `libz-1.dll`、`libzstd.dll`、`libintl-8.dll`、`libiconv-2.dll` | 上面这些 binutils 程序的运行时依赖 | MSYS2 包 `zlib`、`zstd`、`gettext-runtime`、`libiconv` |
+| `gcc.exe` | `windres` 编译 `.rc` 时要调用 C 预处理器 `gcc`；这是一个极简 shim，只删掉 `#pragma` 行、其余原样输出 | 源码在仓库 `.toolchain/gcc-shim/`，编译后复制过去并改名 |
+
+仓库里配合的改动：
+
+- **`scripts/tauri.mjs`**：`pnpm tauri` 的包装器。启动 Tauri CLI 前，如果检测到上面打过补丁的工具链目录（存在 `gcc.exe`），就把该目录和 `~/.cargo/bin` 前置进 `PATH`——因为 cargo 的 `[env] PATH prepend` 对 rustc 启动的子进程不生效（实测无效），而且 `~/.cargo/bin` 不在本机 Windows PATH 里。所以 `pnpm tauri dev` / `pnpm tauri build` 直接可用，无需手动配 PATH。
+- **`src-tauri/Cargo.toml`**：`crate-type = ["rlib"]`。脚手架默认还包含 `cdylib` / `staticlib`（给移动端用），GNU ld 链接该 DLL 时会报 `export ordinal too large`；桌面应用只留 `rlib` 即可。
+- **`.toolchain/gcc-shim/`**：上面 `gcc.exe` 的源码（几十行 Rust，标准库即可编译）。
+
+> 重装/卸载这个 GNU 工具链会把补丁清掉，届时按下面的"方案 B"重做，或改用"方案 A"。
+
+### 在新机器上从源码构建（任选其一）
+
+**方案 A：标准 MSVC 路线（推荐，Tauri 官方支持）**
+
+1. 安装 VS Build Tools 并勾选"使用 C++ 的桌面开发"（含 MSVC 与 Windows SDK）：
+   `winget install Microsoft.VisualStudio.2022.BuildTools`，或直接装 Visual Studio Community；
+2. `rustup default stable-x86_64-pc-windows-msvc`（首次会提示安装该工具链）；
+3. `pnpm install && pnpm tauri build`。
+
+这条路不需要 `gcc.exe` shim 和 MSYS2 binutils；`scripts/tauri.mjs` 检测不到补丁目录会自动只加 `~/.cargo/bin`，仓库代码不用改。GNU 版 `Cargo.toml` 里的 `crate-type = ["rlib"]` 保留即可。
+
+**方案 B：复刻 GNU 补丁（不装 VS）**
+
+1. 从 MSYS2 镜像（如 `https://mirrors.tuna.tsinghua.edu.cn/msys2/mingw/mingw64/`）下载并解包 `.pkg.tar.zst`（Windows 自带 `tar.exe` 可直接解）：`mingw-w64-x86_64-binutils`、`zlib`、`zstd`、`gettext-runtime`、`libiconv`，取出上表列出的 exe / dll；
+2. 复制到 rustup 的 `stable-x86_64-pc-windows-gnu\...\bin\self-contained\` 目录（覆盖自带的 `dlltool.exe`）；
+3. 编译并放置 shim：`cargo build --release --manifest-path .toolchain/gcc-shim/Cargo.toml`，把 `.toolchain/gcc-shim/target/release/gcc-shim.exe` 复制到同一目录并改名为 `gcc.exe`；
+4. 确认默认工具链是 GNU：`rustup default stable-x86_64-pc-windows-gnu`；
+5. `pnpm install && pnpm tauri build`。
+
+> CI（如 GitHub Actions 的 `windows-latest` runner）自带 MSVC 和 Windows SDK，按方案 A 直接 `pnpm tauri build` 即可，无需任何补丁。
 
 ## 开发 / 运行
 
