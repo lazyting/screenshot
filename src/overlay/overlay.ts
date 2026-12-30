@@ -53,12 +53,6 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
 
 export async function initOverlay(m: number): Promise<void> {
   document.body.classList.add('overlay-mode');
-  const meta: MonitorMeta = await api.getMonitor(m);
-  const png = await api.getCapture(m);
-  const bmp = await createImageBitmap(new Blob([png], { type: 'image/png' }));
-
-  const W = meta.w;
-  const H = meta.h;
 
   // ---------- DOM ----------
   const app = document.getElementById('app')!;
@@ -76,18 +70,21 @@ export async function initOverlay(m: number): Promise<void> {
   const uiCv = document.getElementById('c-ui') as HTMLCanvasElement;
   const textEl = document.getElementById('text-input') as HTMLTextAreaElement;
   const toolbar = document.getElementById('toolbar') as HTMLDivElement;
-  for (const cv of [baseCv, annotCv, uiCv]) {
-    cv.width = W;
-    cv.height = H;
-  }
   const baseCtx = baseCv.getContext('2d', { willReadFrequently: true })!;
   const annotCtx = annotCv.getContext('2d')!;
   const uiCtx = uiCv.getContext('2d')!;
-  baseCtx.drawImage(bmp, 0, 0);
-  const basePixels = baseCtx.getImageData(0, 0, W, H);
+
+  // ---------- capture data: filled by prepare() for every capture (this window stays warm and hidden
+  // between captures, so nothing may assume a bitmap exists before the first prepare) ----------
+  let meta: MonitorMeta = { x: 0, y: 0, w: 1, h: 1, scale: 1 };
+  let bmp: CanvasImageSource = document.createElement('canvas');
+  let W = 1;
+  let H = 1;
+  let basePixels: ImageData = new ImageData(1, 1);
+  let dpr = 1;
+  let currentGen = 0;
 
   // ---------- state ----------
-  let dpr = W / stage.getBoundingClientRect().width || 1;
   let phase: Phase = 'idle';
   let sel: Sel | null = null;
   let selBefore: Sel | null = null;
@@ -1166,14 +1163,82 @@ export async function initOverlay(m: number): Promise<void> {
     void doPin();
   });
 
+  // ---------- capture lifecycle ----------
+  // Rust keeps this window hidden and warm. For every capture it bumps a generation, stores the
+  // frozen PNGs and emits `capture-now`; we fetch and paint, then call `overlay_ready`, and Rust
+  // shows all overlays at once — so an empty dark window is never visible on screen.
+  async function prepare(gen: number): Promise<void> {
+    if (gen <= currentGen) return;
+    currentGen = gen;
+
+    // Reset whatever the previous capture session left behind.
+    if (textEdit) {
+      textEdit = null;
+      textEl.style.display = 'none';
+      textEl.value = '';
+    }
+    phase = 'idle';
+    sel = null;
+    selBefore = null;
+    shapes.length = 0;
+    undoStack.length = 0;
+    redoStack.length = 0;
+    counter = 0;
+    hoverSeq++;
+    hoverPending = false;
+    hoverRect = null;
+    pendingClickSel = null;
+    drawing = null;
+    activeHandle = null;
+    erasing = false;
+    busy = false;
+    cursorInside = false;
+    window.clearTimeout(toastTimer);
+    if (toastEl) toastEl.classList.add('hidden');
+
+    try {
+      const m2 = await api.getMonitor(m);
+      const png = await api.getCapture(m);
+      if (gen !== currentGen) return;
+      const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
+      if (gen !== currentGen) {
+        bitmap.close();
+        return;
+      }
+      meta = m2;
+      bmp = bitmap;
+      W = meta.w;
+      H = meta.h;
+      for (const cv of [baseCv, annotCv, uiCv]) {
+        cv.width = W;
+        cv.height = H;
+      }
+      baseCtx.drawImage(bitmap, 0, 0);
+      basePixels = baseCtx.getImageData(0, 0, W, H);
+      const rw = stage.getBoundingClientRect().width;
+      dpr = rw > 0 ? W / rw : window.devicePixelRatio || 1;
+      annotDirty = true;
+      annotCtx.clearRect(0, 0, W, H);
+      uiCtx.clearRect(0, 0, W, H);
+      syncToolbar();
+      updateCursor();
+      redraw();
+      await api.overlayReady(m, gen);
+    } catch (err) {
+      console.error('[snaplite] overlay prepare failed', err);
+    }
+  }
+
   // ---------- init ----------
   buildToolbar();
   updateCursor();
-  redraw();
+  void listen<number>('capture-now', (ev) => {
+    void prepare(Number(ev.payload));
+  });
   // Keep dpr in sync if the window is resized (e.g. DPI change).
   window.addEventListener('resize', () => {
     const r = stage.getBoundingClientRect();
-    if (r.width > 0) {
+    if (r.width > 0 && W > 1) {
       const nd = W / r.width;
       if (Math.abs(nd - dpr) > 0.001) {
         dpr = nd;
@@ -1183,4 +1248,11 @@ export async function initOverlay(m: number): Promise<void> {
       }
     }
   });
+  // Covers the race where `capture-now` was emitted before this page finished loading.
+  try {
+    const pending = await api.overlayPending(m);
+    if (pending !== null && pending !== undefined) void prepare(pending);
+  } catch (err) {
+    console.error('[snaplite] overlay pending check failed', err);
+  }
 }

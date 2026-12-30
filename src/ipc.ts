@@ -37,6 +37,8 @@ export type HotkeyWhich = 'capture' | 'pin';
 export const api = {
   getMonitor: (m: number) => invoke<MonitorMeta>('get_monitor', { m }),
   getCapture: (m: number) => invoke<ArrayBuffer>('get_capture', { m }),
+  overlayReady: (m: number, gen: number) => invoke<void>('overlay_ready', { m, gen }),
+  overlayPending: (m: number) => invoke<number | null>('overlay_pending', { m }),
   detectWindowAt: (x: number, y: number) => invoke<RectOut | null>('detect_window_at', { x, y }),
   cancelCapture: () => invoke<void>('cancel_capture'),
   copyImage: (png: ArrayBuffer) => invoke<void>('copy_image', png),
@@ -48,6 +50,7 @@ export const api = {
   setPinSize: (id: string, w: number, h: number) => invoke<number>('set_pin_size', { id, w, h }),
   copyPin: (id: string) => invoke<void>('copy_pin', { id }),
   savePinAs: (id: string) => invoke<void>('save_pin_as', { id }),
+  pinReady: (id: string) => invoke<void>('pin_ready', { id }),
 
   getSettings: () => invoke<SettingsDto>('get_settings'),
   setHotkey: (which: HotkeyWhich, accelerator: string) => invoke<SettingsDto>('set_hotkey', { which, accelerator }),

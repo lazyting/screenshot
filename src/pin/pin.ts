@@ -35,6 +35,8 @@ export async function initPin(id: string): Promise<void> {
 
   document.body.append(img, menu, badge);
   await img.decode();
+  // The window was created hidden: show it only now that the image is decoded and laid out.
+  await api.pinReady(id).catch(() => {});
 
   let zoom = meta.zoom;
   let opacity = 1;

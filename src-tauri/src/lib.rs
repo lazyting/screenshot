@@ -1,7 +1,7 @@
 mod settings;
 mod win;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -43,6 +43,15 @@ struct AppState {
     next_pin: AtomicU32,
     settings: Mutex<Settings>,
     hotkeys: Mutex<ActiveHotkeys>,
+    /// Capture generation: bumped whenever a capture session starts or ends, so late "ready"
+    /// calls from an older generation are ignored.
+    overlay_gen: AtomicU32,
+    /// Generation whose overlay windows are currently shown (0 = none).
+    overlay_shown_gen: AtomicU32,
+    /// Monitor indexes whose overlay page has painted the current generation.
+    overlay_ready: Mutex<HashSet<usize>>,
+    /// Geometry of the existing warm overlay windows (empty = none).
+    overlay_layout: Mutex<Vec<(i32, i32, u32, u32)>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -199,63 +208,56 @@ fn get_clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
 // Capture session
 // ---------------------------------------------------------------------------
 
-fn close_overlays_inner(app: &AppHandle) -> bool {
-    let mut any = false;
+/// Ends the current capture session: overlays are hidden (kept warm for the next capture) and any
+/// in-flight "prepare" from the previous generation is invalidated. Returns true if any overlay was visible.
+fn hide_overlays_inner(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    state.overlay_active.store(false, Ordering::SeqCst);
+    state.overlay_gen.fetch_add(1, Ordering::SeqCst);
+    state.overlay_ready.lock().unwrap().clear();
+    let mut was_visible = false;
     for (label, w) in app.webview_windows() {
         if label.starts_with("overlay-") {
-            any = true;
-            let _ = w.destroy();
+            if w.is_visible().unwrap_or(false) {
+                was_visible = true;
+                let _ = w.hide();
+            }
         }
     }
-    app.state::<AppState>().overlay_active.store(false, Ordering::SeqCst);
-    any
+    was_visible
 }
 
-fn start_capture(app: &AppHandle) {
+/// Makes sure exactly one hidden overlay window exists per monitor with matching geometry.
+/// Windows are created hidden and are only shown by `overlay_ready` once the page has painted the
+/// frozen screenshot, so an empty dark window is never visible on screen.
+fn ensure_overlay_windows(app: &AppHandle, mons: &[win::Monitor]) -> Result<(), String> {
     let state = app.state::<AppState>();
-    if state.capturing.swap(true, Ordering::SeqCst) {
-        return;
+    let want: Vec<(i32, i32, u32, u32)> = mons.iter().map(|m| (m.x, m.y, m.w as u32, m.h as u32)).collect();
+    let same_layout = { *state.overlay_layout.lock().unwrap() == want };
+    let existing: Vec<String> = app.webview_windows().into_keys().filter(|l| l.starts_with("overlay-")).collect();
+    let want_labels: Vec<String> = (0..mons.len()).map(|i| format!("overlay-{i}")).collect();
+    let missing = want_labels.iter().any(|l| !existing.contains(l));
+    let extra = existing.iter().any(|l| !want_labels.contains(l));
+    if same_layout && !missing && !extra {
+        return Ok(());
     }
-    if let Err(e) = do_start_capture(app) {
-        eprintln!("[snaplite] capture failed: {e}");
-        close_overlays_inner(app);
+    // Monitor layout changed (or windows were closed): rebuild the whole pool.
+    if (!existing.is_empty() && !same_layout) || extra {
+        for l in &existing {
+            if let Some(w) = app.get_webview_window(l) {
+                let _ = w.destroy();
+            }
+        }
+        state.overlay_layout.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_millis(170));
     }
-    state.capturing.store(false, Ordering::SeqCst);
-}
-
-fn do_start_capture(app: &AppHandle) -> Result<(), String> {
-    // 1. Tear down any previous overlay and give DWM a moment to drop it.
-    if close_overlays_inner(app) {
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    // 2. Grab every monitor (each is its own frozen bitmap).
-    let mons = win::enumerate_monitors();
-    if mons.is_empty() {
-        return Err("no monitor found".into());
-    }
-    let mut caps = Vec::with_capacity(mons.len());
-    for (i, m) in mons.iter().enumerate() {
-        let rgba = win::capture_rect(m.x, m.y, m.w, m.h).map_err(|e| format!("monitor {i}: {e}"))?;
-        let png = encode_png(m.w as u32, m.h as u32, &rgba)?;
-        caps.push(MonitorCap { png, w: m.w as u32, h: m.h as u32, x: m.x, y: m.y, scale: m.scale });
-    }
-
-    let (cx, cy) = win::cursor_pos();
-    let focus_idx = mons
-        .iter()
-        .position(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h)
-        .unwrap_or(0);
-
-    *app.state::<AppState>().monitors.lock().unwrap() = caps;
-    app.state::<AppState>().overlay_active.store(true, Ordering::SeqCst);
-
     // SNAPLITE_SHOW_IN_CAPTURE=1 makes overlays capturable (used by the automated visual self-test).
     let exclude = std::env::var("SNAPLITE_SHOW_IN_CAPTURE").is_err();
-
-    // 3. One frameless topmost overlay window per monitor, covering the full monitor rect.
     for (i, m) in mons.iter().enumerate() {
         let label = format!("overlay-{i}");
+        if app.get_webview_window(&label).is_some() {
+            continue;
+        }
         let url = WebviewUrl::App(format!("index.html?mode=overlay&m={i}").into());
         let win = WebviewWindowBuilder::new(app, &label, url)
             .title("SnapLite")
@@ -278,10 +280,56 @@ fn do_start_capture(app: &AppHandle) -> Result<(), String> {
                 unsafe { win::exclude_from_capture(h.0 as *mut std::ffi::c_void) };
             }
         }
-        let _ = win.show();
-        if i == focus_idx {
-            let _ = win.set_focus();
-        }
+    }
+    *state.overlay_layout.lock().unwrap() = want;
+    Ok(())
+}
+
+fn start_capture(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.capturing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) = do_start_capture(app) {
+        eprintln!("[snaplite] capture failed: {e}");
+        hide_overlays_inner(app);
+    }
+    state.capturing.store(false, Ordering::SeqCst);
+}
+
+fn do_start_capture(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+
+    // 1. Invalidate in-flight sessions and hide any overlay that is still on screen.
+    if hide_overlays_inner(app) {
+        // Give DWM a moment to drop the hidden overlay (it is also excluded from capture anyway).
+        std::thread::sleep(Duration::from_millis(110));
+    }
+
+    // 2. Make sure a hidden warm overlay window exists for every monitor, then grab the screens.
+    let mons = win::enumerate_monitors();
+    if mons.is_empty() {
+        return Err("no monitor found".into());
+    }
+    ensure_overlay_windows(app, &mons)?;
+
+    let mut caps = Vec::with_capacity(mons.len());
+    for (i, m) in mons.iter().enumerate() {
+        let rgba = win::capture_rect(m.x, m.y, m.w, m.h).map_err(|e| format!("monitor {i}: {e}"))?;
+        let png = encode_png(m.w as u32, m.h as u32, &rgba)?;
+        caps.push(MonitorCap { png, w: m.w as u32, h: m.h as u32, x: m.x, y: m.y, scale: m.scale });
+    }
+    *state.monitors.lock().unwrap() = caps;
+
+    // 3. Final generation for this capture: ask every (hidden, already loaded) overlay page to fetch
+    //    and paint the frozen bitmap. They call `overlay_ready`; all overlays are shown together
+    //    once every monitor has painted, so the screen never flashes an empty dark window.
+    let gen = state.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.overlay_ready.lock().unwrap().clear();
+    state.overlay_active.store(true, Ordering::SeqCst);
+    for i in 0..mons.len() {
+        let label = format!("overlay-{i}");
+        let _ = app.emit_to(label.as_str(), "capture-now", gen);
     }
     Ok(())
 }
@@ -331,8 +379,7 @@ fn create_pin_window(app: &AppHandle, png: Vec<u8>, w: u32, h: u32) -> Result<St
         .map_err(|e| e.to_string())?;
     let _ = win.set_position(PhysicalPosition::new(x, y));
     let _ = win.set_size(PhysicalSize::new(sw as u32, sh as u32));
-    let _ = win.show();
-    let _ = win.set_focus();
+    // Shown by `pin_ready` once the page has decoded and painted the image (avoids a blank flash).
     Ok(label)
 }
 
@@ -352,8 +399,8 @@ fn pin_from_clipboard(app: &AppHandle) {
 
 fn on_f3(app: &AppHandle) {
     if app.state::<AppState>().overlay_active.load(Ordering::SeqCst) {
-        for (label, _) in app.webview_windows() {
-            if label.starts_with("overlay-") {
+        for (label, w) in app.webview_windows() {
+            if label.starts_with("overlay-") && w.is_visible().unwrap_or(false) {
                 let _ = app.emit_to(label.as_str(), "request-pin", ());
             }
         }
@@ -395,7 +442,7 @@ fn dialog_save_png(app: &AppHandle, bytes: Vec<u8>, overlay_caller: Option<Strin
                     eprintln!("[snaplite] save failed: {e}");
                 }
                 if hide_overlays {
-                    close_overlays_inner(&app_cb);
+                    hide_overlays_inner(&app_cb);
                 }
             }
             None => {
@@ -440,9 +487,64 @@ fn detect_window_at(x: i32, y: i32) -> Option<RectOut> {
     win::detect_window_at(x, y).map(|r| RectOut { x: r.x, y: r.y, w: r.w, h: r.h })
 }
 
+/// Called by an overlay page once it has painted the frozen screenshot for generation `gen`.
+/// When every monitor's overlay is ready they are shown at once, focusing the monitor under the cursor.
+#[tauri::command]
+fn overlay_ready(app: AppHandle, state: State<AppState>, m: usize, gen: u32) {
+    if state.overlay_gen.load(Ordering::SeqCst) != gen || !state.overlay_active.load(Ordering::SeqCst) {
+        return; // stale generation (cancelled or superseded by a newer capture)
+    }
+    let n = state.monitors.lock().unwrap().len();
+    if n == 0 {
+        return;
+    }
+    let all_ready = {
+        let mut ready = state.overlay_ready.lock().unwrap();
+        ready.insert(m);
+        ready.len() >= n
+    };
+    if !all_ready {
+        return;
+    }
+    if state.overlay_shown_gen.swap(gen, Ordering::SeqCst) == gen {
+        return; // already shown for this generation
+    }
+    let (cx, cy) = win::cursor_pos();
+    let focus_idx = {
+        let mons = state.monitors.lock().unwrap();
+        mons.iter().position(|c| cx >= c.x && cx < c.x + c.w as i32 && cy >= c.y && cy < c.y + c.h as i32).unwrap_or(0)
+    };
+    for i in 0..n {
+        let label = format!("overlay-{i}");
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.show();
+            if i == focus_idx {
+                let _ = w.set_focus();
+            }
+        }
+    }
+}
+
+/// Asked by an overlay page when it loads (covers the race where `capture-now` was emitted before
+/// the page finished loading): returns the generation it should prepare, if any.
+#[tauri::command]
+fn overlay_pending(state: State<AppState>, m: usize) -> Option<u32> {
+    if !state.overlay_active.load(Ordering::SeqCst) {
+        return None;
+    }
+    let gen = state.overlay_gen.load(Ordering::SeqCst);
+    if state.overlay_shown_gen.load(Ordering::SeqCst) == gen {
+        return None;
+    }
+    if state.overlay_ready.lock().unwrap().contains(&m) {
+        return None;
+    }
+    Some(gen)
+}
+
 #[tauri::command]
 fn cancel_capture(app: AppHandle) {
-    close_overlays_inner(&app);
+    hide_overlays_inner(&app);
 }
 
 #[tauri::command(async)]
@@ -450,7 +552,7 @@ fn copy_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), St
     let bytes = raw_body(&request)?;
     let (w, h, rgba) = decode_png(&bytes)?;
     set_clipboard_rgba(w as usize, h as usize, &rgba)?;
-    close_overlays_inner(&app);
+    hide_overlays_inner(&app);
     Ok(())
 }
 
@@ -467,12 +569,14 @@ fn pin_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), Str
     let bytes = raw_body(&request)?;
     let (w, h) = png_size(&bytes)?;
     let label = create_pin_window(&app, bytes, w, h)?;
-    close_overlays_inner(&app);
-    // Destroying the foreground overlay hands activation back to whatever app was active before;
-    // give focus back to the fresh pin so wheel/keyboard input reaches it immediately.
-    std::thread::sleep(Duration::from_millis(80));
+    hide_overlays_inner(&app);
+    // Ending the overlay hands activation back to whatever app was active before. If the pin was
+    // already shown by `pin_ready`, give it focus back; otherwise `pin_ready` focuses it when shown.
+    std::thread::sleep(Duration::from_millis(90));
     if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.set_focus();
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.set_focus();
+        }
     }
     Ok(())
 }
@@ -522,6 +626,21 @@ fn save_pin_as(app: AppHandle, state: State<AppState>, id: String) -> Result<(),
     let png = { state.pins.lock().unwrap().get(&id).map(|p| p.png.clone()).ok_or("pin not found")? };
     dialog_save_png(&app, png, None);
     Ok(())
+}
+
+/// Called by a pin page once the image is decoded: the window is shown only now to avoid a blank
+/// flash. It takes focus when no overlay session is active (F3 from the clipboard flow).
+#[tauri::command]
+fn pin_ready(app: AppHandle, state: State<AppState>, id: String) {
+    if !state.pins.lock().unwrap().contains_key(&id) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window(&id) {
+        let _ = win.show();
+        if !state.overlay_active.load(Ordering::SeqCst) {
+            let _ = win.set_focus();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +1013,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_monitor,
             get_capture,
+            overlay_ready,
+            overlay_pending,
             detect_window_at,
             cancel_capture,
             copy_image,
@@ -904,6 +1025,7 @@ pub fn run() {
             set_pin_size,
             copy_pin,
             save_pin_as,
+            pin_ready,
             get_settings,
             set_hotkey,
             reset_hotkeys,
@@ -917,6 +1039,24 @@ pub fn run() {
                 let label = window.label().to_string();
                 if label.starts_with("pin-") {
                     window.app_handle().state::<AppState>().pins.lock().unwrap().remove(&label);
+                } else if label.starts_with("overlay-") {
+                    let app = window.app_handle();
+                    // A Destroyed event for a label that already exists again comes from an old window of a
+                    // rebuilt overlay pool (monitor layout changed) — ignore it.
+                    if app.get_webview_window(&label).is_none() {
+                        // An overlay was closed externally (e.g. Alt+F4): end the capture session, hide the
+                        // remaining overlays and force the pool to be rebuilt on the next capture.
+                        let st = app.state::<AppState>();
+                        st.overlay_active.store(false, Ordering::SeqCst);
+                        st.overlay_gen.fetch_add(1, Ordering::SeqCst);
+                        st.overlay_ready.lock().unwrap().clear();
+                        st.overlay_layout.lock().unwrap().clear();
+                        for (l, w) in app.webview_windows() {
+                            if l.starts_with("overlay-") && l != label {
+                                let _ = w.hide();
+                            }
+                        }
+                    }
                 } else if label == "settings" {
                     // The settings window may be closed while recording a hotkey (hotkeys suspended):
                     // make sure the desired hotkeys are registered again.
@@ -930,6 +1070,16 @@ pub fn run() {
             let loaded = settings::load(handle);
             *handle.state::<AppState>().settings.lock().unwrap() = loaded;
             init_hotkeys(handle);
+            // Pre-create the hidden overlay windows a moment after startup so the first F1 is fast
+            // and shows the frozen screenshot immediately (no dark flash).
+            let warm = handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                let mons = win::enumerate_monitors();
+                if let Err(e) = ensure_overlay_windows(&warm, &mons) {
+                    eprintln!("[snaplite] overlay warm-up failed: {e}");
+                }
+            });
             let args: Vec<String> = std::env::args().collect();
             handle_cli_args(handle, &args);
             Ok(())
