@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
 use serde::Serialize;
@@ -52,6 +52,8 @@ struct AppState {
     overlay_ready: Mutex<HashSet<usize>>,
     /// Geometry of the existing warm overlay windows (empty = none).
     overlay_layout: Mutex<Vec<(i32, i32, u32, u32)>>,
+    /// Last time the warm overlay pool was used; the pool is released after an idle period.
+    overlay_last_used: Mutex<Option<Instant>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -208,6 +210,38 @@ fn get_clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
 // Capture session
 // ---------------------------------------------------------------------------
 
+/// How long the hidden warm overlay pool may stay resident without being used. Keeping three
+/// WebView2 pages loaded costs a few hundred MB, so an idle pool is torn down and recreated on the
+/// next capture (the pages are always created hidden and only shown once painted — never a flash).
+fn overlay_idle_release() -> Duration {
+    let secs = std::env::var("SNAPLITE_OVERLAY_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(180);
+    Duration::from_secs(secs.max(2))
+}
+
+/// Destroys the hidden warm overlay windows so their WebView2 processes exit. The pool is rebuilt
+/// on the next capture by `ensure_overlay_windows`.
+fn release_overlay_pool(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.overlay_active.load(Ordering::SeqCst) {
+        return;
+    }
+    let existing: Vec<String> = app.webview_windows().into_keys().filter(|l| l.starts_with("overlay-")).collect();
+    if existing.is_empty() {
+        return;
+    }
+    state.overlay_gen.fetch_add(1, Ordering::SeqCst);
+    state.overlay_ready.lock().unwrap().clear();
+    state.overlay_layout.lock().unwrap().clear();
+    for l in &existing {
+        if let Some(w) = app.get_webview_window(l) {
+            let _ = w.destroy();
+        }
+    }
+}
+
 /// Ends the current capture session: overlays are hidden (kept warm for the next capture) and any
 /// in-flight "prepare" from the previous generation is invalidated. Returns true if any overlay was visible.
 fn hide_overlays_inner(app: &AppHandle) -> bool {
@@ -223,6 +257,9 @@ fn hide_overlays_inner(app: &AppHandle) -> bool {
                 let _ = w.hide();
             }
         }
+    }
+    if was_visible {
+        *state.overlay_last_used.lock().unwrap() = Some(Instant::now());
     }
     was_visible
 }
@@ -331,6 +368,7 @@ fn do_start_capture(app: &AppHandle) -> Result<(), String> {
         let label = format!("overlay-{i}");
         let _ = app.emit_to(label.as_str(), "capture-now", gen);
     }
+    *state.overlay_last_used.lock().unwrap() = Some(Instant::now());
     Ok(())
 }
 
@@ -1076,9 +1114,33 @@ pub fn run() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(500));
                 let mons = win::enumerate_monitors();
-                if let Err(e) = ensure_overlay_windows(&warm, &mons) {
-                    eprintln!("[snaplite] overlay warm-up failed: {e}");
+                match ensure_overlay_windows(&warm, &mons) {
+                    Ok(_) => *warm.state::<AppState>().overlay_last_used.lock().unwrap() = Some(Instant::now()),
+                    Err(e) => eprintln!("[snaplite] overlay warm-up failed: {e}"),
                 }
+            });
+            // Release the idle warm overlay pool so its WebView2 processes exit when unused.
+            let reaper = handle.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let st = reaper.state::<AppState>();
+                if st.overlay_active.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let idle = st.overlay_last_used.lock().unwrap().map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                if idle < overlay_idle_release() {
+                    continue;
+                }
+                // Reuse the `capturing` flag so a capture starting right now is not disturbed.
+                if st.capturing.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                if !st.overlay_active.load(Ordering::SeqCst)
+                    && st.overlay_last_used.lock().unwrap().map(|t| t.elapsed()).unwrap_or(Duration::ZERO) >= overlay_idle_release()
+                {
+                    release_overlay_pool(&reaper);
+                }
+                st.capturing.store(false, Ordering::SeqCst);
             });
             let args: Vec<String> = std::env::args().collect();
             handle_cli_args(handle, &args);
