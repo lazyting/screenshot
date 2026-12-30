@@ -262,19 +262,42 @@ fn hide_overlays_inner(app: &AppHandle) -> bool {
     state.overlay_gen.fetch_add(1, Ordering::SeqCst);
     state.overlay_ready.lock().unwrap().clear();
     let mut was_visible = false;
+    let mut hwnds: Vec<usize> = Vec::new();
     for (label, w) in app.webview_windows() {
         if label.starts_with("overlay-") {
             if w.is_visible().unwrap_or(false) {
                 was_visible = true;
                 // Non-blocking hide: tao's synchronous hide costs ~20-45 ms per window.
                 if let Ok(h) = w.hwnd() {
-                    unsafe { win::hide_window_async(h.0 as *mut std::ffi::c_void) };
+                    let raw = h.0 as *mut std::ffi::c_void;
+                    hwnds.push(raw as usize);
+                    unsafe { win::hide_window_async(raw) };
                 }
             }
         }
     }
     if was_visible {
         *state.overlay_last_used.lock().unwrap() = Some(Instant::now());
+        // When SNAPLITE_PERF_FILE is set, record when each overlay really becomes invisible so the
+        // hide can be verified to happen in one step (diagnostics only).
+        if std::env::var("SNAPLITE_PERF_FILE").is_ok() {
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let mut done = vec![false; hwnds.len()];
+                let mut remaining = hwnds.len();
+                while remaining > 0 && t0.elapsed() < Duration::from_millis(400) {
+                    for (i, &h) in hwnds.iter().enumerate() {
+                        if !done[i] && !unsafe { win::is_window_visible(h as *mut std::ffi::c_void) } {
+                            done[i] = true;
+                            remaining -= 1;
+                            perf_note(&format!("  hide flip[{i}] at {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                perf_note(&format!("  hide complete after {:.1}ms (remaining={remaining})", t0.elapsed().as_secs_f64() * 1000.0));
+            });
+        }
     }
     was_visible
 }
@@ -505,9 +528,13 @@ fn dialog_save_png(app: &AppHandle, bytes: Vec<u8>, overlay_caller: Option<Strin
     let app_cb = app.clone();
     let hide_overlays = overlay_caller.is_some();
     if hide_overlays {
+        // The overlay page already hides itself on Ctrl+S; this is a no-op safety net for any
+        // overlay that is still visible (posted asynchronously, never blocking the dialog).
         for (label, w) in app.webview_windows() {
             if label.starts_with("overlay-") {
-                let _ = w.hide();
+                if let Ok(h) = w.hwnd() {
+                    unsafe { win::hide_window_async(h.0 as *mut std::ffi::c_void) };
+                }
             }
         }
     }
@@ -523,17 +550,29 @@ fn dialog_save_png(app: &AppHandle, bytes: Vec<u8>, overlay_caller: Option<Strin
                 }
             }
             None => {
-                // Cancelled: bring the overlays back and return keyboard focus to the caller.
+                // Cancelled: bring the overlays back in one step and return focus to the caller.
                 if hide_overlays {
+                    app_cb.state::<AppState>().overlay_active.store(true, Ordering::SeqCst);
+                    let mut caller_hwnd: Option<*mut std::ffi::c_void> = None;
                     for (label, w) in app_cb.webview_windows() {
-                        if label.starts_with("overlay-") {
-                            let _ = w.show();
+                        if !label.starts_with("overlay-") {
+                            continue;
+                        }
+                        let is_caller = overlay_caller.as_deref() == Some(label.as_str());
+                        if let Ok(h) = w.hwnd() {
+                            let raw = h.0 as *mut std::ffi::c_void;
+                            unsafe { win::show_window_async(raw, is_caller) };
+                            if is_caller {
+                                caller_hwnd = Some(raw);
+                            }
                         }
                     }
-                    if let Some(caller) = overlay_caller {
-                        if let Some(w) = app_cb.get_webview_window(&caller) {
-                            let _ = w.set_focus();
-                        }
+                    if let Some(raw) = caller_hwnd {
+                        let raw = raw as usize;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(12));
+                            unsafe { win::activate_window(raw as *mut std::ffi::c_void) };
+                        });
                     }
                 }
             }
@@ -673,14 +712,18 @@ fn overlay_pending(state: State<AppState>, m: usize) -> Option<CaptureNow> {
 
 #[tauri::command]
 fn cancel_capture(app: AppHandle) {
+    perf_note(&format!("t={:.1} cancel_capture", since_capture_start()));
     hide_overlays_inner(&app);
 }
 
 #[tauri::command(async)]
 fn copy_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    perf_note(&format!("t={:.1} copy_image enter", since_capture_start()));
     let bytes = raw_body(&request)?;
     let (w, h, rgba) = decode_png(&bytes)?;
+    perf_note(&format!("t={:.1} copy_image decoded", since_capture_start()));
     set_clipboard_rgba(w as usize, h as usize, &rgba)?;
+    perf_note(&format!("t={:.1} copy_image clipboard done", since_capture_start()));
     hide_overlays_inner(&app);
     Ok(())
 }
@@ -697,10 +740,12 @@ fn save_image_as(app: AppHandle, window: tauri::WebviewWindow, request: tauri::i
 fn pin_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let bytes = raw_body(&request)?;
     let (w, h) = png_size(&bytes)?;
-    let label = create_pin_window(&app, bytes, w, h)?;
+    // End the overlay immediately (the page also hides itself on F3); creating the WebView2 pin
+    // window takes a few hundred ms, which must happen after the screen is already unfrozen.
     hide_overlays_inner(&app);
-    // Ending the overlay hands activation back to whatever app was active before. If the pin was
-    // already shown by `pin_ready`, give it focus back; otherwise `pin_ready` focuses it when shown.
+    let label = create_pin_window(&app, bytes, w, h)?;
+    // If the pin was already shown by `pin_ready`, give it focus back; otherwise `pin_ready` will
+    // focus it when it is shown.
     std::thread::sleep(Duration::from_millis(90));
     if let Some(win) = app.get_webview_window(&label) {
         if win.is_visible().unwrap_or(false) {

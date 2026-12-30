@@ -142,6 +142,10 @@ pub unsafe fn hide_window_async(hwnd: *mut c_void) {
     ShowWindowAsync(hwnd as HWND, SW_HIDE);
 }
 
+pub unsafe fn is_window_visible(hwnd: *mut c_void) -> bool {
+    IsWindowVisible(hwnd as HWND) != 0
+}
+
 /// Brings a just-shown window to the foreground. Tries SetForegroundWindow first and, when the
 /// foreground lock refuses it, attaches to the foreground thread's input queue and retries.
 pub unsafe fn activate_window(hwnd: *mut c_void) {

@@ -184,21 +184,3 @@ body.overlay-mode {
   background: rgba(46, 168, 255, 0.24);
   color: #6cc0ff;
 }
-
-#toast {
-  position: absolute;
-  z-index: 20;
-  left: 50%;
-  top: 24px;
-  transform: translateX(-50%);
-  padding: 7px 14px;
-  border-radius: 8px;
-  background: rgba(20, 21, 24, 0.9);
-  color: #fff;
-  font-size: 13px;
-  pointer-events: none;
-}
-
-#toast.hidden {
-  display: none;
-}

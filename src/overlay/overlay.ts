@@ -118,8 +118,6 @@ export async function initOverlay(m: number): Promise<void> {
   let busy = false;
   let annotDirty = true;
   let rafPending = false;
-  let toastEl: HTMLDivElement | null = null;
-  let toastTimer = 0;
 
   // ---------- helpers ----------
   const inside = (s: Sel, x: number, y: number): boolean => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h;
@@ -138,18 +136,6 @@ export async function initOverlay(m: number): Promise<void> {
     // Lazy 1x1 read from the software base canvas: much cheaper than copying the whole frame.
     const d = baseCtx.getImageData(xi, yi, 1, 1).data;
     return { r: d[0], g: d[1], b: d[2] };
-  }
-
-  function showToast(msg: string): void {
-    if (!toastEl) {
-      toastEl = document.createElement('div');
-      toastEl.id = 'toast';
-      stage.appendChild(toastEl);
-    }
-    toastEl.textContent = msg;
-    toastEl.classList.remove('hidden');
-    window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => toastEl?.classList.add('hidden'), 1800);
   }
 
   function snapshot(): void {
@@ -1126,13 +1112,15 @@ export async function initOverlay(m: number): Promise<void> {
     if (!sel || busy) return;
     if (textEdit) commitText();
     busy = true;
+    // Confirming ends the capture instantly: hide the overlay first, then encode & copy in the
+    // background (hidden pages keep running, so the clipboard still gets the image).
+    void api.cancelCapture().catch(() => {});
     try {
       const buf = await compose();
       await api.copyImage(buf);
     } catch (err) {
       busy = false;
       console.error('[snaplite] copy failed', err);
-      showToast(`复制失败：${String(err)}`);
     }
   }
 
@@ -1140,12 +1128,13 @@ export async function initOverlay(m: number): Promise<void> {
     if (!sel || busy) return;
     if (textEdit) commitText();
     busy = true;
+    // Hide right away; if the user cancels the dialog, Rust restores the overlays (same state).
+    void api.cancelCapture().catch(() => {});
     try {
       const buf = await compose();
       await api.saveImageAs(buf);
     } catch (err) {
       console.error('[snaplite] save failed', err);
-      showToast(`保存失败：${String(err)}`);
     } finally {
       busy = false;
     }
@@ -1155,13 +1144,14 @@ export async function initOverlay(m: number): Promise<void> {
     if (!sel || busy) return;
     if (textEdit) commitText();
     busy = true;
+    // Unfreeze immediately; the pin window is created hidden and appears once painted.
+    void api.cancelCapture().catch(() => {});
     try {
       const buf = await compose();
       await api.pinImage(buf);
     } catch (err) {
       busy = false;
       console.error('[snaplite] pin failed', err);
-      showToast(`贴图失败：${String(err)}`);
     }
   }
 
@@ -1201,8 +1191,6 @@ export async function initOverlay(m: number): Promise<void> {
     busy = false;
     cursorInside = false;
     movedSincePrepare = false;
-    window.clearTimeout(toastTimer);
-    if (toastEl) toastEl.classList.add('hidden');
 
     try {
       const [m2, png] = await Promise.all([api.getMonitor(m), api.getCapture(m)]);
