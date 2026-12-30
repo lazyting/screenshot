@@ -1,0 +1,625 @@
+mod win;
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use arboard::{Clipboard, ImageData};
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder,
+};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+struct MonitorCap {
+    png: Vec<u8>,
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    scale: f64,
+}
+
+struct PinData {
+    png: Vec<u8>,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Default)]
+struct AppState {
+    monitors: Mutex<Vec<MonitorCap>>,
+    overlay_active: AtomicBool,
+    capturing: AtomicBool,
+    pins: Mutex<HashMap<String, PinData>>,
+    next_pin: AtomicU32,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct MonitorMeta {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    scale: f64,
+}
+
+#[derive(Serialize)]
+struct RectOut {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PinMeta {
+    w: u32,
+    h: u32,
+    zoom: f64,
+}
+
+// ---------------------------------------------------------------------------
+// PNG helpers
+// ---------------------------------------------------------------------------
+
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut dec = png::Decoder::new(Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width, info.height);
+    let data = &buf[..info.buffer_size()];
+    let n = (w as usize) * (h as usize);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut v = Vec::with_capacity(n * 4);
+            for px in data.chunks_exact(3) {
+                v.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            v
+        }
+        png::ColorType::Grayscale => {
+            let mut v = Vec::with_capacity(n * 4);
+            for &g in data {
+                v.extend_from_slice(&[g, g, g, 255]);
+            }
+            v
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut v = Vec::with_capacity(n * 4);
+            for px in data.chunks_exact(2) {
+                v.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            v
+        }
+        other => return Err(format!("unsupported png color type {other:?}")),
+    };
+    Ok((w, h, rgba))
+}
+
+fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("invalid png".into());
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((w, h))
+}
+
+fn raw_body(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => Ok(b.clone()),
+        _ => Err("expected raw binary body".into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+
+fn set_clipboard_rgba(w: usize, h: usize, rgba: &[u8]) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let img = ImageData { width: w, height: h, bytes: rgba.to_vec().into() };
+        match Clipboard::new().and_then(|mut cb| cb.set_image(img)) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+    Err(last)
+}
+
+fn get_clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
+    let mut last = String::new();
+    for _ in 0..6 {
+        match Clipboard::new().and_then(|mut cb| cb.get_image()) {
+            Ok(img) => {
+                let n = img.width * img.height * 4;
+                if img.bytes.len() < n {
+                    return Err("clipboard image has unexpected size".into());
+                }
+                return Ok((img.width, img.height, img.bytes[..n].to_vec()));
+            }
+            Err(e) => {
+                last = e.to_string();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(last)
+}
+
+// ---------------------------------------------------------------------------
+// Capture session
+// ---------------------------------------------------------------------------
+
+fn close_overlays_inner(app: &AppHandle) -> bool {
+    let mut any = false;
+    for (label, w) in app.webview_windows() {
+        if label.starts_with("overlay-") {
+            any = true;
+            let _ = w.destroy();
+        }
+    }
+    app.state::<AppState>().overlay_active.store(false, Ordering::SeqCst);
+    any
+}
+
+fn start_capture(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.capturing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) = do_start_capture(app) {
+        eprintln!("[snaplite] capture failed: {e}");
+        close_overlays_inner(app);
+    }
+    state.capturing.store(false, Ordering::SeqCst);
+}
+
+fn do_start_capture(app: &AppHandle) -> Result<(), String> {
+    // 1. Tear down any previous overlay and give DWM a moment to drop it.
+    if close_overlays_inner(app) {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // 2. Grab every monitor (each is its own frozen bitmap).
+    let mons = win::enumerate_monitors();
+    if mons.is_empty() {
+        return Err("no monitor found".into());
+    }
+    let mut caps = Vec::with_capacity(mons.len());
+    for (i, m) in mons.iter().enumerate() {
+        let rgba = win::capture_rect(m.x, m.y, m.w, m.h).map_err(|e| format!("monitor {i}: {e}"))?;
+        let png = encode_png(m.w as u32, m.h as u32, &rgba)?;
+        caps.push(MonitorCap { png, w: m.w as u32, h: m.h as u32, x: m.x, y: m.y, scale: m.scale });
+    }
+
+    let (cx, cy) = win::cursor_pos();
+    let focus_idx = mons
+        .iter()
+        .position(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h)
+        .unwrap_or(0);
+
+    *app.state::<AppState>().monitors.lock().unwrap() = caps;
+    app.state::<AppState>().overlay_active.store(true, Ordering::SeqCst);
+
+    // SNAPLITE_SHOW_IN_CAPTURE=1 makes overlays capturable (used by the automated visual self-test).
+    let exclude = std::env::var("SNAPLITE_SHOW_IN_CAPTURE").is_err();
+
+    // 3. One frameless topmost overlay window per monitor, covering the full monitor rect.
+    for (i, m) in mons.iter().enumerate() {
+        let label = format!("overlay-{i}");
+        let url = WebviewUrl::App(format!("index.html?mode=overlay&m={i}").into());
+        let win = WebviewWindowBuilder::new(app, &label, url)
+            .title("SnapLite")
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .visible(false)
+            .focused(false)
+            .background_color(tauri::window::Color(15, 15, 15, 255))
+            .build()
+            .map_err(|e| e.to_string())?;
+        // Move first: crossing monitors triggers WM_DPICHANGED and tao re-scales the window to keep its
+        // logical size, so the physical size must be applied afterwards.
+        let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
+        let _ = win.set_size(PhysicalSize::new(m.w as u32, m.h as u32));
+        if exclude {
+            if let Ok(h) = win.hwnd() {
+                unsafe { win::exclude_from_capture(h.0 as *mut std::ffi::c_void) };
+            }
+        }
+        let _ = win.show();
+        if i == focus_idx {
+            let _ = win.set_focus();
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pinned images
+// ---------------------------------------------------------------------------
+
+fn create_pin_window(app: &AppHandle, png: Vec<u8>, w: u32, h: u32) -> Result<String, String> {
+    let n = {
+        let st = app.state::<AppState>();
+        let n = st.next_pin.fetch_add(1, Ordering::SeqCst) + 1;
+        st.pins.lock().unwrap().insert(format!("pin-{n}"), PinData { png, w, h });
+        n
+    };
+    let label = format!("pin-{n}");
+    let (cx, cy) = win::cursor_pos();
+    let work = win::work_area_at(cx, cy);
+
+    // Fit large images into the work area; smaller ones stay 1:1.
+    let mut sw = w as f64;
+    let mut sh = h as f64;
+    let max_w = (work.w as f64) * 0.92;
+    let max_h = (work.h as f64) * 0.92;
+    let f = (max_w / sw).min(max_h / sh).min(1.0);
+    if f < 1.0 {
+        sw = (sw * f).round().max(24.0);
+        sh = (sh * f).round().max(24.0);
+    }
+    let x = ((cx as f64) - sw / 2.0).clamp(work.x as f64, (work.x + work.w) as f64 - sw) as i32;
+    let y = ((cy as f64) - 16.0).clamp(work.y as f64, (work.y + work.h) as f64 - sh) as i32;
+
+    let url = WebviewUrl::App(format!("index.html?mode=pin&id={label}").into());
+    let win = WebviewWindowBuilder::new(app, &label, url)
+        .title("SnapLite Pin")
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .transparent(true)
+        .visible(false)
+        .focused(true)
+        .background_color(tauri::window::Color(0, 0, 0, 0))
+        .inner_size(sw, sh)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_size(PhysicalSize::new(sw as u32, sh as u32));
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(label)
+}
+
+fn pin_from_clipboard(app: &AppHandle) {
+    match get_clipboard_image() {
+        Ok((w, h, rgba)) => match encode_png(w as u32, h as u32, &rgba) {
+            Ok(png) => {
+                if let Err(e) = create_pin_window(app, png, w as u32, h as u32) {
+                    eprintln!("[snaplite] pin failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("[snaplite] pin encode failed: {e}"),
+        },
+        Err(e) => eprintln!("[snaplite] clipboard has no image: {e}"),
+    }
+}
+
+fn on_f3(app: &AppHandle) {
+    if app.state::<AppState>().overlay_active.load(Ordering::SeqCst) {
+        for (label, _) in app.webview_windows() {
+            if label.starts_with("overlay-") {
+                let _ = app.emit_to(label.as_str(), "request-pin", ());
+            }
+        }
+    } else {
+        let a = app.clone();
+        std::thread::spawn(move || pin_from_clipboard(&a));
+    }
+}
+
+/// Shows the native "Save as" dialog. When `overlay_caller` is set, the topmost overlay windows are
+/// hidden while the dialog is open (otherwise they would cover it) and restored if the user cancels.
+fn dialog_save_png(app: &AppHandle, bytes: Vec<u8>, overlay_caller: Option<String>) {
+    let name = format!("SnapLite_{}.png", win::timestamp());
+    let mut builder = app.dialog().file().set_file_name(name.clone()).add_filter("PNG 图片", &["png"]);
+    if let Ok(dir) = app.path().picture_dir() {
+        builder = builder.set_directory(dir);
+    }
+    let app_cb = app.clone();
+    let hide_overlays = overlay_caller.is_some();
+    if hide_overlays {
+        for (label, w) in app.webview_windows() {
+            if label.starts_with("overlay-") {
+                let _ = w.hide();
+            }
+        }
+    }
+    builder.save_file(move |path| {
+        let saved = path.and_then(|fp| fp.into_path().ok());
+        match saved {
+            Some(p) => {
+                if let Err(e) = std::fs::write(&p, &bytes) {
+                    eprintln!("[snaplite] save failed: {e}");
+                }
+                if hide_overlays {
+                    close_overlays_inner(&app_cb);
+                }
+            }
+            None => {
+                // Cancelled: bring the overlays back and return keyboard focus to the caller.
+                if hide_overlays {
+                    for (label, w) in app_cb.webview_windows() {
+                        if label.starts_with("overlay-") {
+                            let _ = w.show();
+                        }
+                    }
+                    if let Some(caller) = overlay_caller {
+                        if let Some(w) = app_cb.get_webview_window(&caller) {
+                            let _ = w.set_focus();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Commands: overlay
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_monitor(state: State<AppState>, m: usize) -> Result<MonitorMeta, String> {
+    let mons = state.monitors.lock().unwrap();
+    let c = mons.get(m).ok_or("monitor index out of range")?;
+    Ok(MonitorMeta { x: c.x, y: c.y, w: c.w, h: c.h, scale: c.scale })
+}
+
+#[tauri::command]
+fn get_capture(state: State<AppState>, m: usize) -> Result<tauri::ipc::Response, String> {
+    let mons = state.monitors.lock().unwrap();
+    let c = mons.get(m).ok_or("monitor index out of range")?;
+    Ok(tauri::ipc::Response::new(c.png.clone()))
+}
+
+#[tauri::command]
+fn detect_window_at(x: i32, y: i32) -> Option<RectOut> {
+    win::detect_window_at(x, y).map(|r| RectOut { x: r.x, y: r.y, w: r.w, h: r.h })
+}
+
+#[tauri::command]
+fn cancel_capture(app: AppHandle) {
+    close_overlays_inner(&app);
+}
+
+#[tauri::command(async)]
+fn copy_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let bytes = raw_body(&request)?;
+    let (w, h, rgba) = decode_png(&bytes)?;
+    set_clipboard_rgba(w as usize, h as usize, &rgba)?;
+    close_overlays_inner(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_image_as(app: AppHandle, window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let bytes = raw_body(&request)?;
+    dialog_save_png(&app, bytes, Some(window.label().to_string()));
+    Ok(())
+}
+
+// `async` (thread-pool): creating a WebView2 window must not run on the main thread inside an IPC handler.
+#[tauri::command(async)]
+fn pin_image(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let bytes = raw_body(&request)?;
+    let (w, h) = png_size(&bytes)?;
+    let label = create_pin_window(&app, bytes, w, h)?;
+    close_overlays_inner(&app);
+    // Destroying the foreground overlay hands activation back to whatever app was active before;
+    // give focus back to the fresh pin so wheel/keyboard input reaches it immediately.
+    std::thread::sleep(Duration::from_millis(80));
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Commands: pinned windows
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_pin_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<PinMeta, String> {
+    let pins = state.pins.lock().unwrap();
+    let p = pins.get(&id).ok_or("pin not found")?;
+    let sw = app
+        .get_webview_window(&id)
+        .and_then(|w| w.inner_size().ok())
+        .map(|s| s.width)
+        .unwrap_or(p.w);
+    Ok(PinMeta { w: p.w, h: p.h, zoom: sw as f64 / p.w.max(1) as f64 })
+}
+
+#[tauri::command]
+fn get_pin_data(state: State<AppState>, id: String) -> Result<tauri::ipc::Response, String> {
+    let pins = state.pins.lock().unwrap();
+    let p = pins.get(&id).ok_or("pin not found")?;
+    Ok(tauri::ipc::Response::new(p.png.clone()))
+}
+
+#[tauri::command]
+fn set_pin_size(app: AppHandle, id: String, w: u32, h: u32) -> Result<f64, String> {
+    let win = app.get_webview_window(&id).ok_or("pin window not found")?;
+    let w = w.clamp(24, 30000);
+    let h = h.clamp(24, 30000);
+    win.set_size(PhysicalSize::new(w, h)).map_err(|e| e.to_string())?;
+    let orig_w = app.state::<AppState>().pins.lock().unwrap().get(&id).map(|p| p.w).unwrap_or(w);
+    Ok(w as f64 / orig_w.max(1) as f64)
+}
+
+#[tauri::command]
+fn copy_pin(state: State<AppState>, id: String) -> Result<(), String> {
+    let png = { state.pins.lock().unwrap().get(&id).map(|p| p.png.clone()).ok_or("pin not found")? };
+    let (w, h, rgba) = decode_png(&png)?;
+    set_clipboard_rgba(w as usize, h as usize, &rgba)
+}
+
+#[tauri::command]
+fn save_pin_as(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    let png = { state.pins.lock().unwrap().get(&id).map(|p| p.png.clone()).ok_or("pin not found")? };
+    dialog_save_png(&app, png, None);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// App wiring
+// ---------------------------------------------------------------------------
+
+fn register_hotkey(app: &tauri::AppHandle, key: &str, fallback: &str, action: fn(&AppHandle)) {
+    let gs = app.global_shortcut();
+    let r = gs.on_shortcut(key, move |ah, _sc, ev| {
+        if ev.state() == ShortcutState::Pressed {
+            action(ah);
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[snaplite] hotkey {key} unavailable ({e}), falling back to {fallback}");
+        let r2 = app.global_shortcut().on_shortcut(fallback, move |ah, _sc, ev| {
+            if ev.state() == ShortcutState::Pressed {
+                action(ah);
+            }
+        });
+        if let Err(e2) = r2 {
+            eprintln!("[snaplite] fallback hotkey {fallback} unavailable too: {e2}");
+        }
+    }
+}
+
+fn action_capture(app: &AppHandle) {
+    let a = app.clone();
+    std::thread::spawn(move || start_capture(&a));
+}
+
+fn action_pin(app: &AppHandle) {
+    on_f3(app);
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let capture = MenuItem::with_id(app, "capture", "截图  (F1)", true, None::<&str>)?;
+    let pin = MenuItem::with_id(app, "pin", "贴图剪贴板图片  (F3)", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 SnapLite", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&capture, &pin, &sep, &quit])?;
+
+    TrayIconBuilder::with_id("main-tray")
+        .icon(app.default_window_icon().unwrap().clone())
+        .tooltip("SnapLite — F1 截图 · F3 贴图")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, ev| match ev.id().as_ref() {
+            "capture" => action_capture(app),
+            "pin" => action_pin(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, ev| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                action_capture(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn handle_cli_args(app: &AppHandle, args: &[String]) {
+    if args.iter().any(|a| a == "--capture") {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            start_capture(&a);
+        });
+    } else if args.iter().any(|a| a == "--pin-clipboard") {
+        let a = app.clone();
+        std::thread::spawn(move || pin_from_clipboard(&a));
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    win::enable_dpi_awareness();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            handle_cli_args(app, &args);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            get_monitor,
+            get_capture,
+            detect_window_at,
+            cancel_capture,
+            copy_image,
+            save_image_as,
+            pin_image,
+            get_pin_meta,
+            get_pin_data,
+            set_pin_size,
+            copy_pin,
+            save_pin_as
+        ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let label = window.label().to_string();
+                if label.starts_with("pin-") {
+                    window.app_handle().state::<AppState>().pins.lock().unwrap().remove(&label);
+                }
+            }
+        })
+        .setup(|app| {
+            build_tray(app)?;
+            let handle = app.handle();
+            register_hotkey(handle, "F1", "Ctrl+Alt+F1", action_capture);
+            register_hotkey(handle, "F3", "Ctrl+Alt+F3", action_pin);
+            let args: Vec<String> = std::env::args().collect();
+            handle_cli_args(handle, &args);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                // Keep running in the tray when the last window closes; exit only via app.exit().
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
+}

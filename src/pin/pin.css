@@ -1,0 +1,84 @@
+html.pin-html,
+html.pin-html body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+}
+
+body.pin-mode {
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+}
+
+.pin-img {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  -webkit-user-drag: none;
+  user-drag: none;
+  cursor: move;
+}
+
+.pin-menu {
+  position: fixed;
+  z-index: 5;
+  min-width: 124px;
+  padding: 4px;
+  background: #26282d;
+  color: #e9eaee;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.5);
+  font-size: 13px;
+}
+
+.pin-menu.hidden {
+  display: none;
+}
+
+.pin-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pin-menu button:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.pin-menu hr {
+  margin: 4px 2px;
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.pin-badge {
+  position: fixed;
+  left: 50%;
+  top: 10px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(20, 21, 24, 0.86);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.pin-badge.hidden {
+  display: none;
+}
